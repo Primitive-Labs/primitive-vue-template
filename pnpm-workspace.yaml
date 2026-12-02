@@ -2,7 +2,6 @@ minimumReleaseAgeExclude:
   - js-bao
   - js-bao-wss-client
   - primitive-admin
-  - primitive-app
 
 allowBuilds:
   esbuild: true
