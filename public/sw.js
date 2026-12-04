@@ -29,6 +29,12 @@ const TOKEN_CACHE = {
 // Track whether persisted state has been loaded
 let stateLoadedPromise = null;
 
+// Advances whenever the identity the worker acts for changes (app, user,
+// cache name) or the client drops its token. A token read, or a request,
+// started under an earlier identity never sends that token or touches that
+// identity's cache once it is over.
+let IDENTITY_GENERATION = 0;
+
 // In-memory metadata example; persist to IndexedDB if you need SW restarts to keep state.
 const BLOB_METADATA = new Map();
 
@@ -173,16 +179,27 @@ async function getAuthTokenFromIDB(appId) {
 }
 
 // Helper: Get cached token or refresh if stale
+// A read that outlives an identity change answers null and caches nothing:
+// what it read may be the previous user's token.
 async function getCachedAuthToken() {
+  const generation = IDENTITY_GENERATION;
   const now = Date.now();
   const isStale = now - TOKEN_CACHE.lastFetched > TOKEN_CACHE.refreshIntervalMs;
 
   if (!TOKEN_CACHE.token || isStale) {
-    TOKEN_CACHE.token = await getAuthTokenFromIDB(STATE.appId);
+    const token = await getAuthTokenFromIDB(STATE.appId);
+    if (generation !== IDENTITY_GENERATION) return null;
+    TOKEN_CACHE.token = token;
     TOKEN_CACHE.lastFetched = now;
   }
 
   return TOKEN_CACHE.token;
+}
+
+function forgetToken() {
+  TOKEN_CACHE.token = null;
+  TOKEN_CACHE.lastFetched = 0;
+  IDENTITY_GENERATION += 1;
 }
 
 async function loadPersistedState() {
@@ -214,6 +231,29 @@ async function ensureStateLoaded() {
   await stateLoadedPromise;
 }
 
+// A key the client sends as null clears the stored value: a signed-out
+// client sends `userId: null` and `blobs.cachePrefix: null`. A change of
+// user, or of app, drops the cached token.
+function applyInit(payload) {
+  const previousAppId = STATE.appId;
+  const previousUserId = STATE.userId;
+  const previousCachePrefix = STATE.cachePrefix;
+  STATE.appId = payload.appId ?? STATE.appId;
+  if ("userId" in payload) STATE.userId = payload.userId ?? null;
+  if (payload.blobs && "cachePrefix" in payload.blobs) {
+    STATE.cachePrefix = payload.blobs.cachePrefix ?? null;
+  }
+  STATE.globalAdminAppId = payload.globalAdminAppId ?? STATE.globalAdminAppId;
+  STATE.apiBaseUrl = payload.apiBaseUrl ?? STATE.apiBaseUrl;
+  if (
+    STATE.appId !== previousAppId ||
+    STATE.userId !== previousUserId ||
+    STATE.cachePrefix !== previousCachePrefix
+  ) {
+    forgetToken();
+  }
+}
+
 self.addEventListener("message", (event) => {
   const data = (event && event.data) ?? {};
   const type = data && data.type;
@@ -224,27 +264,30 @@ self.addEventListener("message", (event) => {
   if (!type) return;
 
   if (type === "jsBao:init") {
-    const appIdChanged = payload.appId && payload.appId !== STATE.appId;
-    STATE.appId = payload.appId ?? STATE.appId;
-    STATE.userId = payload.userId ?? STATE.userId;
-    STATE.cachePrefix = payload.blobs?.cachePrefix ?? STATE.cachePrefix;
-    STATE.globalAdminAppId = payload.globalAdminAppId ?? STATE.globalAdminAppId;
-    STATE.apiBaseUrl = payload.apiBaseUrl ?? STATE.apiBaseUrl;
-
-    // Invalidate token cache if appId changed
-    if (appIdChanged) {
-      TOKEN_CACHE.token = null;
-      TOKEN_CACHE.lastFetched = 0;
-    }
-
+    // Applied once persisted state has loaded, so a late load cannot undo it.
+    const applied = (async () => {
+      await ensureStateLoaded();
+      applyInit(payload);
+      await persistState();
+    })();
     try {
       if (event && typeof event.waitUntil === "function") {
-        event.waitUntil(persistState());
-      } else {
-        persistState();
+        event.waitUntil(applied);
       }
     } catch (e) {
       logError("message.persistState.init", e);
+    }
+  } else if (type === "jsBao:tokenUpdated") {
+    // A signed-out client sends `token: null`: forget the cached token.
+    if (payload.token == null) forgetToken();
+  } else if (type === "jsBao:db3BlobsDropped") {
+    const dropped = dropDb3Copies(payload);
+    try {
+      if (event && typeof event.waitUntil === "function") {
+        event.waitUntil(dropped);
+      }
+    } catch (e) {
+      logError("message.db3BlobsDropped", e);
     }
   } else if (type === "jsBao:getState") {
     // Respond with current STATE (use cached token)
@@ -300,11 +343,12 @@ self.addEventListener("fetch", (event) => {
   try {
     const url = new URL(event.request.url);
 
-    // Quick pre-check: only handle blob download requests, of a document or
-    // of a database (db3)
+    // Quick pre-check: only handle blob downloads, of a document, of a
+    // database (db3) or of a bucket
     if (
       !url.pathname.includes("/api/documents/") &&
-      !url.pathname.includes("/api/db3/")
+      !url.pathname.includes("/api/db3/") &&
+      !url.pathname.includes("/api/blob-buckets/")
     )
       return;
     if (!url.pathname.includes("/blobs/")) return;
@@ -320,14 +364,10 @@ self.addEventListener("fetch", (event) => {
         if (url.origin !== apiOrigin) return fetch(event.request);
 
         if (!STATE.appId) return fetch(event.request);
-        const api = `/app/${STATE.appId}/api/`;
-        if (
-          !url.pathname.startsWith(`${api}documents/`) &&
-          !url.pathname.startsWith(`${api}db3/`)
-        )
-          return fetch(event.request);
+        const family = blobFamily(url.pathname, `/app/${STATE.appId}/api/`);
+        if (!family) return fetch(event.request);
 
-        return handleProxy(event.request);
+        return handleProxy(event.request, family);
       })()
     );
   } catch (e) {
@@ -335,7 +375,91 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
-async function handleProxy(request) {
+async function currentToken() {
+  return getCachedAuthToken();
+}
+
+// --- Blob downloads -------------------------------------------------------
+//
+// Document blobs are served cache-first. db3 and bucket blobs follow the
+// cache rules the JS client follows, over the same Cache store: a copy is
+// served as stored for 30 minutes, then revalidated with one conditional GET
+// before it is served while online. 304 keeps it, 200 replaces it, 403 or 404
+// removes it; anything else, or no network, serves the copy. The time a copy
+// was stored or last confirmed is the `X-Blob-Confirmed-At` header of its
+// cache entry, so a copy either side confirmed is fresh for the other.
+
+const CONFIRMED_AT = "X-Blob-Confirmed-At";
+// An upload still in the client's queue: never revalidated or removed here.
+const UPLOAD_PENDING = "X-Blob-Upload-Pending";
+const MAX_AGE_MS = 30 * 60 * 1000;
+const MAX_CACHED_BYTES = 10 * 1024 * 1024;
+// How many times the client reported each db3 lost: a request started before
+// a drop stores nothing when it finishes.
+const DB3_DROPS = new Map();
+
+/** "documents", "db3" or "bucket" for a blob download path of this app, else null. */
+function blobFamily(pathname, api) {
+  if (!pathname.includes("/blobs/") || !pathname.endsWith("/download")) return null;
+  if (pathname.startsWith(`${api}documents/`)) return "documents";
+  if (pathname.startsWith(`${api}db3/`)) return "db3";
+  if (pathname.startsWith(`${api}blob-buckets/`)) return "bucket";
+  return null;
+}
+
+function db3IdOf(pathname) {
+  const match = /\/api\/db3\/([^/]+)\/blobs\//.exec(pathname);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function hasSignedInUser() {
+  return Boolean(STATE.userId || STATE.cachePrefix);
+}
+
+function blobCacheName() {
+  return STATE.cachePrefix ?? `js-bao-blobs:${STATE.appId}:${STATE.userId}`;
+}
+
+/** The request sent upstream: the page's headers, the token when given, the tenant header. */
+function upstreamRequest(request, url, token, options = {}) {
+  const headers = options.headers ?? new Headers(request.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (STATE.globalAdminAppId) {
+    headers.set("X-Global-Admin-App-Id", STATE.globalAdminAppId);
+  }
+  return new Request(url.toString(), {
+    method: options.method ?? request.method,
+    headers,
+    redirect: request.redirect,
+    cache: "no-store",
+    credentials: "omit",
+    mode: "cors",
+  });
+}
+
+/** Who the worker acts for now: a request keeps the identity it started under. */
+function currentIdentity() {
+  return {
+    generation: IDENTITY_GENERATION,
+    signedIn: hasSignedInUser(),
+    cacheName: blobCacheName(),
+  };
+}
+
+/** A signed-out request: forwarded with no token, and no cache read or written. */
+async function forwardSignedOut(request, upstreamUrl, family, metadata) {
+  const upstream = await fetch(upstreamRequest(request, upstreamUrl, null));
+  return upstream.status === 200
+    ? blobAnswer(stripDisposition(upstream), family, metadata)
+    : upstream;
+}
+
+async function handleProxy(request, family, attempt = 0) {
   // Load state if not already loaded
   await ensureStateLoaded();
 
@@ -357,53 +481,362 @@ async function handleProxy(request) {
   if (metadata) {
     BLOB_METADATA.set(canonicalKey, metadata);
   }
-
-  // Use cached auth token (refreshed once per minute)
-  const token = await getCachedAuthToken();
-
-  const headers = new Headers(request.headers);
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  if (STATE.globalAdminAppId) {
-    headers.set("X-Global-Admin-App-Id", STATE.globalAdminAppId);
-  }
-
-  const upstreamRequest = new Request(upstreamUrl.toString(), {
-    method: request.method,
-    headers,
-    redirect: request.redirect,
-    cache: "no-store",
-    credentials: "omit",
-    mode: "cors",
-  });
-
-  const cacheName =
-    STATE.cachePrefix ?? `js-bao-blobs:${STATE.appId}:${STATE.userId}`;
-  const cache = await caches.open(cacheName);
-
-  const canonicalRequest = new Request(canonicalKey, { method: "GET" });
   const effectiveMetadata = metadata ?? BLOB_METADATA.get(canonicalKey) ?? null;
 
-  const cached = await cache.match(canonicalRequest);
-  if (cached) {
-    return applyDisposition(cached, effectiveMetadata);
+  // A db3 or bucket download that carries its own Authorization was started
+  // for that user (the JS client's own read): forwarded with that header, and
+  // no cache read or written, so it never meets this worker's user's copies.
+  if (family !== "documents" && request.headers.has("Authorization")) {
+    return fetch(upstreamRequest(request, upstreamUrl, null));
   }
 
-  const upstream = await fetch(upstreamRequest);
+  // No signed-in user: forward with no token, and read and write no cache.
+  const identity = currentIdentity();
+  if (!identity.signedIn) {
+    return forwardSignedOut(request, upstreamUrl, family, effectiveMetadata);
+  }
+
+  // Use cached auth token (refreshed once per minute)
+  const token = await currentToken();
+
+  // The identity changed while the token was read: this request starts again
+  // as the new one, and never sends this token or uses this cache.
+  const current = () => identity.generation === IDENTITY_GENERATION;
+  const restart = () =>
+    attempt < 2
+      ? handleProxy(request, family, attempt + 1)
+      : forwardSignedOut(request, upstreamUrl, family, effectiveMetadata);
+  if (!current()) return restart();
+
+  if (family !== "documents") {
+    return handleCachedBlob(request, family, {
+      token,
+      upstreamUrl,
+      canonicalKey,
+      metadata: effectiveMetadata,
+      identity,
+      current,
+      restart,
+    });
+  }
+
+  const cache = await caches.open(identity.cacheName);
+  const canonicalRequest = new Request(canonicalKey, { method: "GET" });
+
+  const cached = await cache.match(canonicalRequest);
+  if (!current()) return restart();
+  if (cached) {
+    return blobAnswer(cached, family, effectiveMetadata);
+  }
+
+  const upstream = await fetch(upstreamRequest(request, upstreamUrl, token));
   if (!upstream.ok || request.method !== "GET") {
     logError("[ServiceWorker] handleProxy upstream not ok: ", { upstream });
     return upstream;
   }
 
   const sanitized = stripDisposition(upstream);
+  if (current()) {
+    try {
+      await cache.put(canonicalRequest, sanitized.clone());
+    } catch (err) {
+      logError("[SW] Failed to write blob cache entry", err);
+    }
+  }
+
+  return blobAnswer(sanitized, family, effectiveMetadata);
+}
+
+/** A db3 or bucket download, under the cache rules. */
+async function handleCachedBlob(request, family, ctx) {
+  const { token, upstreamUrl, canonicalKey, metadata, identity, current, restart } = ctx;
+  const db3Id = family === "db3" ? db3IdOf(new URL(canonicalKey).pathname) : null;
+  const dropsAtStart = db3Id ? DB3_DROPS.get(db3Id) ?? 0 : 0;
+  // Nothing is stored once the db3 was dropped or the identity changed.
+  const mayStore = () =>
+    current() && !(db3Id !== null && (DB3_DROPS.get(db3Id) ?? 0) !== dropsAtStart);
+
+  // A HEAD is forwarded with the token and stores nothing.
+  if (request.method !== "GET") {
+    return fetch(upstreamRequest(request, upstreamUrl, token));
+  }
+  // The client's own revalidation or forced download (fetch cache mode
+  // `no-store`): forwarded, answered as the server answered, no cache read or write.
+  if (request.cache === "no-store") {
+    return fetch(upstreamRequest(request, upstreamUrl, token));
+  }
+
+  const cache = await caches.open(identity.cacheName);
+  const canonicalRequest = new Request(canonicalKey, { method: "GET" });
+  const cached = await cache.match(canonicalRequest);
+  if (!current()) return restart();
+
+  if (!cached) {
+    const upstream = await fetch(upstreamRequest(request, upstreamUrl, token));
+    if (upstream.status !== 200) return upstream;
+    const sanitized = stripDisposition(upstream);
+    await keepCopy(cache, canonicalRequest, sanitized, mayStore);
+    return blobAnswer(sanitized, family, metadata);
+  }
+
+  const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+  if (!isStale(cached.headers, Date.now()) || offline || !token) {
+    return blobAnswer(cached, family, metadata);
+  }
+
+  // Concurrent requests for one stale copy share one conditional GET; each
+  // builds its own answer from the outcome.
+  const settled = await sharedRevalidation(
+    `${identity.generation}\n${identity.cacheName}\n${canonicalKey}`,
+    () =>
+      revalidateCopy(request, cache, canonicalRequest, cached.clone(), {
+        token,
+        canonicalKey,
+        current,
+        mayStore,
+      })
+  );
+  if (settled.kind === "replaced" || settled.kind === "removed") {
+    const response = new Response(settled.body.slice(0), {
+      status: settled.status,
+      statusText: settled.statusText,
+      headers: settled.headers,
+    });
+    return settled.kind === "replaced" ? blobAnswer(response, family, metadata) : response;
+  }
+  // Confirmed (304), or nothing decided: the copy is served.
+  return blobAnswer(cached, family, metadata);
+}
+
+/** Revalidations in flight, by identity, cache and canonical key. */
+const REVALIDATIONS = new Map();
+
+function sharedRevalidation(key, run) {
+  const running = REVALIDATIONS.get(key);
+  if (running) return running;
+  const promise = run().finally(() => {
+    if (REVALIDATIONS.get(key) === promise) REVALIDATIONS.delete(key);
+  });
+  REVALIDATIONS.set(key, promise);
+  return promise;
+}
+
+/**
+ * One conditional GET of a stale copy (the canonical URL, the token, the
+ * copy's etag, no Range), applied to the cache. 304 restarts its clock, 200
+ * replaces it, 403 or 404 removes it. No answer, any other status, or a 200
+ * whose body breaks off keeps the copy as it was. The outcome carries the
+ * bytes, so every request sharing it can answer from them.
+ */
+async function revalidateCopy(request, cache, canonicalRequest, cached, { token, canonicalKey, current, mayStore }) {
+  const headers = new Headers();
+  const etag = cached.headers.get("ETag");
+  if (etag) headers.set("If-None-Match", etag);
+  let answer;
   try {
-    await cache.put(canonicalRequest, sanitized.clone());
+    answer = await fetch(
+      upstreamRequest(request, new URL(canonicalKey), token, { method: "GET", headers })
+    );
+  } catch {
+    return { kind: "keep" };
+  }
+
+  if (answer.status === 304) {
+    await keepCopy(cache, canonicalRequest, cached, mayStore, cached);
+    return { kind: "confirmed" };
+  }
+  if (answer.status === 200) {
+    let body;
+    try {
+      body = await answer.arrayBuffer();
+    } catch {
+      // The connection failed after the headers: nothing was decided.
+      return { kind: "keep" };
+    }
+    const fresh = stripDisposition(
+      new Response(body, { status: 200, statusText: answer.statusText, headers: answer.headers })
+    );
+    const outcome = {
+      kind: "replaced",
+      status: 200,
+      statusText: fresh.statusText,
+      headers: new Headers(fresh.headers),
+      body,
+    };
+    await keepCopy(cache, canonicalRequest, fresh, mayStore);
+    return outcome;
+  }
+  if (answer.status === 403 || answer.status === 404) {
+    const body = await answer.arrayBuffer().catch(() => new ArrayBuffer(0));
+    if (current()) {
+      try {
+        // An upload queued under this id while the request ran owns the entry now.
+        if (!(await heldByUpload(cache, canonicalRequest))) {
+          await cache.delete(canonicalRequest);
+          console.info("[ServiceWorker] blob cache entry removed", {
+            status: answer.status,
+            key: canonicalKey,
+          });
+        }
+      } catch {}
+    }
+    return {
+      kind: "removed",
+      status: answer.status,
+      statusText: answer.statusText,
+      headers: new Headers(answer.headers),
+      body,
+    };
+  }
+  // 401, 429, 5xx and anything else cannot decide: the copy is served and
+  // its time is not restarted.
+  try {
+    await answer.body?.cancel();
+  } catch {}
+  return { kind: "keep" };
+}
+
+/** Whether a copy must be revalidated before it is served. */
+function isStale(headers, now) {
+  if (headers.get(UPLOAD_PENDING)) return false;
+  const confirmedAt = headers.get(CONFIRMED_AT);
+  // Stored before the cache rules: left as it is until the client marks it.
+  if (confirmedAt === null) return false;
+  const at = Number(confirmedAt);
+  return !Number.isFinite(at) || now - at >= MAX_AGE_MS;
+}
+
+/** Whether the entry under `key` is now a queued upload's, which these rules never touch. */
+async function heldByUpload(cache, key) {
+  const entry = await cache.match(key);
+  return Boolean(entry && entry.headers.get(UPLOAD_PENDING));
+}
+
+/** Whether two cache entries are the same stored copy. */
+function sameCopy(a, b) {
+  return ["ETag", CONFIRMED_AT, UPLOAD_PENDING, "Content-Length"].every(
+    (name) => a.headers.get(name) === b.headers.get(name)
+  );
+}
+
+/**
+ * Store `response` as the confirmed copy now, unless it is over 10 MB, or
+ * `mayStore()` says its db3 was dropped or the identity changed meanwhile.
+ * An entry a queued upload wrote meanwhile is left as it is; with `expected`
+ * (a 304's copy), so is an entry that is no longer that copy.
+ */
+async function keepCopy(cache, key, response, mayStore, expected) {
+  const length = Number(response.headers.get("Content-Length"));
+  if (Number.isFinite(length) && length > MAX_CACHED_BYTES) {
+    if (mayStore()) {
+      try {
+        if (!(await heldByUpload(cache, key))) await cache.delete(key);
+      } catch {}
+    }
+    return;
+  }
+  if (!mayStore()) return;
+  try {
+    const headers = new Headers(response.headers);
+    headers.delete("Content-Disposition");
+    headers.delete(UPLOAD_PENDING);
+    headers.set(CONFIRMED_AT, String(Date.now()));
+    const body = await response.clone().arrayBuffer();
+    const now = await cache.match(key);
+    if (now && now.headers.get(UPLOAD_PENDING)) return;
+    if (expected && (!now || !sameCopy(now, expected))) return;
+    if (!mayStore()) return;
+    await cache.put(key, new Response(body, { status: 200, headers }));
+    // The db3 was dropped, or the identity changed, while this was written:
+    // what was written goes.
+    if (!mayStore()) await cache.delete(key);
   } catch (err) {
     logError("[SW] Failed to write blob cache entry", err);
   }
+}
 
-  return applyDisposition(sanitized, effectiveMetadata);
+/**
+ * Remove the cached blobs of each dropped db3 from the cache the message
+ * names (the current user's when it names none). An entry marked
+ * upload-pending stays, and so does one stored before the cache rules (neither
+ * header), which may be an upload an older client queued: the client, which
+ * knows its queue, removes it when it is not.
+ */
+async function dropDb3Copies({ db3Ids, appId, cacheName } = {}) {
+  const ids = Array.isArray(db3Ids)
+    ? db3Ids.filter((id) => typeof id === "string" && id)
+    : [];
+  // Counted before any wait, so a request already running sees it.
+  for (const id of ids) DB3_DROPS.set(id, (DB3_DROPS.get(id) ?? 0) + 1);
+  if (ids.length === 0) return;
+  await ensureStateLoaded();
+  // The cache of the user who lost the db3, which the message names; an
+  // older client names none, and means the worker's current user.
+  const named = typeof cacheName === "string" && cacheName ? cacheName : null;
+  const app = named && typeof appId === "string" && appId ? appId : STATE.appId;
+  if (!app || (!named && !hasSignedInUser())) return;
+  let removed = 0;
+  try {
+    const cache = await caches.open(named ?? blobCacheName());
+    const prefixes = ids.map(
+      (id) => `/app/${app}/api/db3/${encodeURIComponent(id)}/blobs/`
+    );
+    for (const key of await cache.keys()) {
+      const path = new URL(key.url).pathname;
+      if (!prefixes.some((prefix) => path.startsWith(prefix))) continue;
+      const entry = await cache.match(key);
+      if (!entry || entry.headers.get(UPLOAD_PENDING)) continue;
+      if (entry.headers.get(CONFIRMED_AT) === null) continue;
+      if (await cache.delete(key)) removed += 1;
+    }
+  } catch (e) {
+    logError("dropDb3Copies", e);
+  }
+  console.info("[ServiceWorker] db3 blob cache entries dropped", { db3Ids: ids, removed });
+}
+
+/** Whether a bucket blob of `contentType` may be answered inline (the server's rule). */
+function isInlineSafeType(contentType) {
+  const raw = String(contentType ?? "");
+  const essence = raw.split(";")[0].trim();
+  if (raw.includes(",") || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(essence)) {
+    return false;
+  }
+  const type = essence.toLowerCase();
+  return (
+    (type.startsWith("image/") && type !== "image/svg+xml") ||
+    type.startsWith("audio/") ||
+    type.startsWith("video/")
+  );
+}
+
+/**
+ * The answer the page gets: never the bookkeeping headers. A bucket blob is
+ * `inline` only when asked for and of an inline-safe type, else
+ * `attachment`, and always `nosniff`; other blobs take the query's disposition.
+ */
+function blobAnswer(response, family, metadata) {
+  const headers = new Headers(response.headers);
+  headers.delete(CONFIRMED_AT);
+  headers.delete(UPLOAD_PENDING);
+  const plain = new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+  if (family !== "bucket") return applyDisposition(plain, metadata);
+  headers.set(
+    "Content-Disposition",
+    metadata?.disposition === "inline" && isInlineSafeType(headers.get("Content-Type"))
+      ? "inline"
+      : "attachment"
+  );
+  headers.set("X-Content-Type-Options", "nosniff");
+  return new Response(plain.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 function buildCanonicalKey(origin, pathname) {

@@ -335,6 +335,59 @@ const handleGenericProxy = async (request, env, config, url) => {
   }
 };
 
+// #6566: the auth proxy mints session cookies, so it must answer only the
+// app's own pages. A link, a form on another site or a redirect chain that
+// reaches /proxy/oauth/callback would otherwise exchange someone else's code
+// in this browser and set their refresh token as a first-party cookie.
+// With Fetch Metadata, only a same-origin request that is not a navigation is
+// forwarded. Without it (older browsers), a foreign Origin is refused, and the
+// OAuth exchange must carry the client's marker header, which a navigation
+// cannot send.
+const PROXY_REFUSED_MESSAGE =
+  "Request refused: the auth proxy accepts only same-origin requests from the app";
+
+const refuseUntrustedProxyRequest = (request, url) => {
+  const site = request.headers.get("Sec-Fetch-Site");
+  const mode = request.headers.get("Sec-Fetch-Mode");
+  const dest = request.headers.get("Sec-Fetch-Dest");
+  let allowed;
+  if (site) {
+    allowed = site === "same-origin" && mode !== "navigate" && dest !== "document";
+  } else {
+    const origin = request.headers.get("Origin");
+    // The API router ignores empty path segments, so `oauth/callback/` and
+    // `oauth//callback` reach the same exchange: compare the canonical form.
+    const proxyPath = url.pathname
+      .substring(PROXY_PREFIX.length + 1)
+      .split("/")
+      .filter(Boolean)
+      .join("/")
+      .toLowerCase();
+    allowed =
+      !(origin && origin !== url.origin) &&
+      !(
+        request.method.toUpperCase() === "GET" &&
+        proxyPath === "oauth/callback" &&
+        request.headers.get("X-Js-Bao-OAuth-Exchange") !== "1"
+      );
+  }
+  if (allowed) return null;
+  // Path and header values only: the query can carry an OAuth code or token.
+  console.warn("[WORKER][proxy] Refused request", {
+    path: url.pathname,
+    secFetchSite: site,
+    secFetchMode: mode,
+    secFetchDest: dest,
+  });
+  return new Response(JSON.stringify({ error: PROXY_REFUSED_MESSAGE }), {
+    status: 403,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+};
+
 export default {
   async fetch(request, env) {
     console.log(
@@ -357,6 +410,8 @@ export default {
       const isOAuthRoute = url.pathname.startsWith(PROXY_OAUTH_PREFIX);
 
       if (isAuthRoute || isOAuthRoute) {
+        const refused = refuseUntrustedProxyRequest(request, url);
+        if (refused) return refused;
         // Use generic proxy handler for all auth/* and oauth/* routes
         return handleGenericProxy(request, env, config, url);
       }

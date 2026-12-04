@@ -2,8 +2,8 @@ import debounce from "lodash.debounce";
 import type { ComputedRef, Ref } from "vue";
 import {
   computed,
-  onMounted,
-  onUnmounted,
+  getCurrentScope,
+  onScopeDispose,
   ref,
   toRaw,
   unref,
@@ -162,7 +162,9 @@ function stableStringify(value: unknown): string {
  * This helper centralizes a common pattern in the app:
  * - Wait until `ready` is true.
  * - Load data (optionally based on reactive `queryParams`).
- * - Reload on model changes and on the client's db3 events.
+ * - Reload on model changes and on the client's db3 events. A change that
+ *   arrives while a load runs lets that load land, then runs one more load
+ *   for all the changes made during it, so a busy model still shows rows.
  *
  * ```ts
  * const { data, showSkeleton } = useJsBaoDataLoader({
@@ -201,28 +203,21 @@ export function useJsBaoDataLoader<
   // True once the skeleton-delay timer fires while a load is in flight. Only
   // relevant once `ready`; see `showSkeleton` below.
   const skeletonDelayElapsed = ref(false);
-  // #3023 — the load that started last is the one whose result lands. The
-  // subscriptions below are deliberately live from the start, so two loads can
-  // be in flight at once: a change that arrives while the first load is still
-  // reading schedules a second one, and without this counter the slower first
-  // load could finish last and put its stale (usually empty) result back.
+  // What the rows on screen answer: bumped when the query changes or `ready`
+  // goes false, and a load started under an older generation lands nothing.
   let loadGeneration = 0;
-  // The generation the next scheduled load will claim, taken the moment that
-  // load is SCHEDULED rather than when it starts. The reload a change asks for
-  // waits out the debounce first, and a first load that resolves inside that
-  // window would otherwise still count as current: it would publish the empty
-  // result the reload exists to replace, and set `initialDataLoaded` — which
-  // is what a one-shot consumer (an "is this db3 empty?" bootstrap) reads.
-  let scheduledGeneration: number | null = null;
+  // The generation of the load running now, or `null`. One load runs at a
+  // time: a change that arrives while it reads does not drop it (on a model
+  // that changes faster than one load takes, nothing would ever land), it asks
+  // for one more load after it instead.
+  let inFlightGeneration: number | null = null;
+  // A reload was asked for while a load was running. That load's end runs it,
+  // once, however many arrived.
+  let reloadAfterInFlight = false;
 
-  /**
-   * Retire whatever is in flight: a newer load has been decided on, so no
-   * result from before it may land. Idempotent — a burst of changes that the
-   * debounce coalesces into one reload reserves one generation.
-   */
-  const supersedeInFlightLoads = () => {
-    if (scheduledGeneration === null) scheduledGeneration = ++loadGeneration;
-  };
+  const loadInFlight = () => inFlightGeneration === loadGeneration;
+  // The scope that created the loader was disposed: nothing loads again.
+  let disposed = false;
 
   let skeletonTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -268,13 +263,12 @@ export function useJsBaoDataLoader<
   });
 
   const performLoad = async (reason: string) => {
+    if (disposed) return;
     if (!isReady.value) {
       logger.debug("loadData skipped: not ready", {
         reason,
         queryParams: toRaw(queryValue.value),
       });
-      // Any load still in flight was superseded when this one was scheduled.
-      isLoading.value = false;
       return;
     }
     if (isPaused.value) {
@@ -283,7 +277,10 @@ export function useJsBaoDataLoader<
         queryParams: toRaw(queryValue.value),
       });
       reloadPendingWhilePaused = true;
-      isLoading.value = false;
+      return;
+    }
+    if (loadInFlight()) {
+      reloadAfterInFlight = true;
       return;
     }
 
@@ -292,15 +289,16 @@ export function useJsBaoDataLoader<
       queryParams: toRaw(queryValue.value),
     });
     if (!initialDataLoaded.value) armSkeletonTimer();
-    const generation = scheduledGeneration ?? ++loadGeneration;
-    scheduledGeneration = null;
+    const generation = loadGeneration;
+    inFlightGeneration = generation;
     isLoading.value = true;
     try {
       const result = await loadData(queryValue.value);
       if (generation !== loadGeneration) {
-        logger.debug("loadData result dropped: a newer load started", {
-          reason,
-        });
+        logger.debug(
+          "loadData result dropped: the query changed or ready went false",
+          { reason }
+        );
         return;
       }
       data.value = result;
@@ -315,14 +313,13 @@ export function useJsBaoDataLoader<
       });
     } catch (error) {
       if (generation !== loadGeneration) {
-        // #3023 — a newer load overtook this one, and its result is what the
-        // view shows. A failure this late is a failure of a request nobody is
-        // waiting for any more: reporting it would put the caller into an
-        // error state over data that did load.
-        logger.debug("loadData error dropped: a newer load started", {
-          reason,
-          error,
-        });
+        // The query changed or `ready` went false while this load ran: nobody
+        // is waiting for it any more, and reporting its failure would put the
+        // caller into an error state over a read it no longer shows.
+        logger.debug(
+          "loadData error dropped: the query changed or ready went false",
+          { reason, error }
+        );
         return;
       }
       lastError.value = error;
@@ -339,6 +336,14 @@ export function useJsBaoDataLoader<
         queryParams: toRaw(queryValue.value),
         error,
       });
+    } finally {
+      if (inFlightGeneration === generation) inFlightGeneration = null;
+      if (generation === loadGeneration && reloadAfterInFlight) {
+        // Every change that arrived while this load ran is coalesced into one
+        // more load, which starts now: the load itself was the wait.
+        reloadAfterInFlight = false;
+        void performLoad("Changed while loading");
+      }
     }
   };
 
@@ -354,9 +359,12 @@ export function useJsBaoDataLoader<
       reloadPendingWhilePaused = true;
       return;
     }
-    // Synchronously, ahead of the debounce: from here on the load in flight is
-    // stale, whether or not the reload has started (#3023).
-    supersedeInFlightLoads();
+    if (loadInFlight()) {
+      // The load running now lands, and one more runs when it ends: it may
+      // have read before this change.
+      reloadAfterInFlight = true;
+      return;
+    }
     runScheduledLoad(reason);
   };
 
@@ -367,7 +375,7 @@ export function useJsBaoDataLoader<
   const clearData = () => {
     runScheduledLoad.cancel();
     loadGeneration++;
-    scheduledGeneration = null;
+    reloadAfterInFlight = false;
     data.value = null;
     lastError.value = null;
     isLoading.value = false;
@@ -380,28 +388,43 @@ export function useJsBaoDataLoader<
 
   const unsubscribeFns: Array<() => void> = [];
 
-  onMounted(async () => {
-    // Subscribe to model changes
-    for (const model of subscribeTo) {
+  const unsubscribeAll = () => {
+    while (unsubscribeFns.length) {
       try {
-        const unsubscribe = model.subscribe(() => {
-          // #3023 — deliberately NOT gated on the first load having finished.
-          // The initial sync of a db3 opened with an empty local replica
-          // lands while that load is still reading, so a gate here left the
-          // view on the empty result with nothing left to move it.
-          if (!isReady.value) return;
-          scheduleReload("Subscribed models changed");
-        });
-        unsubscribeFns.push(unsubscribe);
-      } catch (error) {
-        logger.warn("Failed to subscribe to model", { error });
+        unsubscribeFns.pop()!();
+      } catch {
+        // Ignore unsubscribe errors
       }
     }
+  };
 
-    // Reload when a db3 this view may read becomes ready, gone or evicted.
-    if (toBoolean(reloadOnDb3Events, true)) {
+  // Subscribed at once, not in `onMounted`: a loader created outside a
+  // component (a Pinia store, an `effectScope`) runs no lifecycle hooks. The
+  // scope it was created in owns the subscriptions; a component's scope is
+  // disposed when it unmounts.
+  for (const model of subscribeTo) {
+    try {
+      const unsubscribe = model.subscribe(() => {
+        // #3023 — deliberately NOT gated on the first load having finished.
+        // The initial sync of a db3 opened with an empty local replica
+        // lands while that load is still reading, so a gate here left the
+        // view on the empty result with nothing left to move it.
+        if (!isReady.value) return;
+        scheduleReload("Subscribed models changed");
+      });
+      unsubscribeFns.push(unsubscribe);
+    } catch (error) {
+      logger.warn("Failed to subscribe to model", { error });
+    }
+  }
+
+  // Reload when a db3 this view may read becomes ready, gone or evicted.
+  if (toBoolean(reloadOnDb3Events, true)) {
+    void (async () => {
       try {
         const client = await getAppClient();
+        // The scope may have been disposed while the client was resolving.
+        if (disposed) return;
         for (const event of ["db3:ready", "db3:gone", "db3:evicted"] as const) {
           const handler = () => {
             if (!isReady.value) return;
@@ -416,19 +439,17 @@ export function useJsBaoDataLoader<
           error,
         });
       }
-    }
-  });
+    })();
+  }
 
-  onUnmounted(() => {
-    disarmSkeletonTimer();
-    for (const unsubscribe of unsubscribeFns) {
-      try {
-        unsubscribe();
-      } catch {
-        // Ignore unsubscribe errors
-      }
-    }
-  });
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      disposed = true;
+      runScheduledLoad.cancel();
+      disarmSkeletonTimer();
+      unsubscribeAll();
+    });
+  }
 
   watch(
     isReady,

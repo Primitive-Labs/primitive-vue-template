@@ -50,13 +50,13 @@ export default defineConfig(({ command, mode }) => {
     ],
     ...(hosted ? { define: HOSTED_EMPTY_IDENTITY } : {}),
     build: {
-      // The Primitive client + Vue runtime baseline is ~1.73 MB minified
-      // (~492 kB gzip), so Vite's generic 500 kB chunk advisory always fires
-      // on a fresh scaffold. Calibrate the threshold just above that baseline
-      // — the advisory stays useful for real app-side bloat. As your app
-      // grows, prefer code-splitting (dynamic import() per route) over
-      // raising this further.
-      chunkSizeWarningLimit: 1800,
+      // Vite's chunk-size advisory is off: the Primitive client alone is far
+      // past Vite's generic 500 kB default, so the advisory would fire on
+      // every build of a fresh app. To turn it back on, set this just above
+      // your own app's main chunk (in kB, as `vite build` prints it), or
+      // delete the line for Vite's default. As your app grows, prefer
+      // code-splitting with a dynamic import() per route.
+      chunkSizeWarningLimit: 100_000,
     },
     resolve: {
       alias: {
