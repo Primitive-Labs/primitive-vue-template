@@ -134,7 +134,7 @@ Generated files are committed; never edit them. For field options, records and a
 
 ### Choosing which types the client generates
 
-`pnpm codegen` generates every type file of the selected environment. When some types are opened only by server functions, name the ones this client uses in a `bao-codegen.json` beside `package.json`:
+`pnpm codegen` generates every type file of the selected environment, or of the environment `"codegenEnvironment"` in `primitive/config.json` names: an app whose environment trees are copies of one another sets it so every build generates the same files. When some types are opened only by server functions, name the ones this client uses in a `bao-codegen.json` beside `package.json`:
 
 ```json
 { "types": ["notes", "contacts"] }
@@ -525,11 +525,15 @@ They cross in practice — a production front end against the alpha backend, or
 dev and prod builds that both hit `primitiveapi.com` with different app IDs —
 so omitting either is an error. The app ID and API origin reach the worker as
 `--var APP_ID:...` / `--var API_ORIGIN:...`, read from the Primitive
-environment rather than from any `.env` file.
+environment rather than from any `.env` file. The script resolves that
+environment through `primitive-admin/vite`, as the build and `pnpm codegen`
+do, so a `primitive/config.json` the build would refuse stops the deploy
+before anything runs.
 
 ### 1. Prerequisites
 
 - Cloudflare account with Workers access
+- The app's dependencies installed (`pnpm install`); `--check` needs them too.
 - `wrangler` is installed as a dev dependency (no separate install needed).
   The deploy runs that pinned copy through `pnpm exec`, so no
   `pnpm approve-builds` step is needed either.

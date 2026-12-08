@@ -46,25 +46,28 @@
  *   pnpm cf-deploy --deploy-env production --primitive-env feature-x --preview-alias feature-x
  *
  * `primitive/config.json` is the ONLY place the backend URL and app ID are
- * typed. This script reads them from there and passes them to the worker as
- * `--var APP_ID` / `--var API_ORIGIN`; the build gets `PRIMITIVE_ENV` so the
- * `primitiveEnv()` Vite plugin resolves the same environment. An identity key
- * (`VITE_APP_ID`, `VITE_API_URL`, `VITE_WS_URL`, `VITE_APP_NAME`) in a `.env`
- * file or the shell is a hard error rather than a silent second source.
+ * typed. This script resolves the environment through `resolvePrimitiveEnv`
+ * from `primitive-admin/vite` — the resolver the `primitiveEnv()` Vite plugin
+ * and `scripts/codegen.mjs` use — and passes its `appId` and `apiUrl` to the
+ * worker as `--var APP_ID` / `--var API_ORIGIN`; the codegen and the build get
+ * `PRIMITIVE_ENV` so they resolve the same environment. A tree that resolver
+ * refuses is refused here, in its words, before anything is planned. An
+ * identity key (`VITE_APP_ID`, `VITE_API_URL`, `VITE_WS_URL`, `VITE_APP_NAME`)
+ * in a `.env` file or the shell is a hard error rather than a silent second
+ * source.
  *
- * Node builtins only, and every spawn is an argv array with `shell: false`.
+ * Static imports are node builtins: the argument, identity and passthrough
+ * checks run before `primitive-admin/vite` is loaded, so they need no install.
+ * Every spawn is an argv array with `shell: false`.
  */
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(__dirname, "..");
-
-/** Schema version of `primitive/config.json` this script understands. */
-const CONFIG_VERSION = 1;
 
 /**
  * The association document Apple fetches, generated per deploy (#3081).
@@ -89,8 +92,10 @@ const REDIRECT_URI_KEY = "VITE_OAUTH_REDIRECT_URI";
 /**
  * `<Application Identifier Prefix>.<bundle id>` — the prefix is ten
  * alphanumerics, usually the Team ID (a legacy app's can differ; TN2311).
- * Duplicated from the CLI's `ios-app-id.ts` on purpose: this script is
- * self-contained, node builtins only, as the identity rules here already are.
+ * A copy of the CLI's `ios-app-id.ts` rule, held equal by the parity test
+ * (`cli/tests/unit/vue-cf-deploy-aasa-parity-3081.test.ts`): the resolver does
+ * not carry `iosAppId`, and sharing the rule would need a new `primitive-admin`
+ * export and a CLI release.
  */
 const IOS_APP_ID = /^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/;
 
@@ -98,7 +103,7 @@ const IOS_APP_ID = /^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1"]);
 
 /**
- * The CLI's `iosAppId` and `webUrl` rules, restated for the two readers below.
+ * The CLI's `iosAppId` and `webUrl` rules, restated for the raw read below.
  *
  * `primitive/config.json` is committed and hand-edited — the README says so
  * for an environment that already exists — so a value that never went through
@@ -162,8 +167,8 @@ const EXPECTED_ENV_KEY = "VITE_EXPECTED_PRIMITIVE_ENV";
 /** Machine-local state, beside the project's `primitive/` tree. */
 const LOCAL_STATE_DISPLAY = ".primitive/local.json";
 
-/** The environment names the CLI accepts, as `env-resolver-core.ts` has it. */
-const ENVIRONMENT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+/** The module the environment is resolved through, as the build and codegen do. */
+const RESOLVER_MODULE = "primitive-admin/vite";
 
 /** What wrangler prints after `versions upload`: the per-version and the per-alias URL. */
 const VERSION_URL_LINE = /Version Preview URL:\s*(https?:\/\/\S+)/;
@@ -250,229 +255,72 @@ function parseArgs(argv) {
 }
 
 /**
- * Refuses a project that never migrated off the pre-#3153 layout: a config
- * document under `.primitive/` with no `primitive/config.json` beside it.
+ * Loads `resolvePrimitiveEnv` and `PrimitiveEnvError` from `primitive-admin/vite`.
  *
- * The same one-sentence message the CLI and the Swift pre-build script give —
- * the file found, the file expected, no document — so a project that never
- * migrated fails identically wherever it is deployed from. Anything else left
- * under `.primitive/` beside a migrated tree is ignored (#3392).
+ * Loaded on demand, after every check that needs nothing installed, so a bare
+ * token or an identity override is still named in a checkout that never ran
+ * `pnpm install`.
  */
-function failUnmigratedProject(found, expected) {
-  fail(
-    `Found ${found} but no ${expected}: this project still uses the retired layout ` +
-      "under .primitive/, which is never read.",
-  );
-}
-
-/** Finds `primitive/config.json`, honoring the PRIMITIVE_PROJECT_CONFIG override. */
-function findProjectConfigPath() {
-  const override = process.env.PRIMITIVE_PROJECT_CONFIG;
-  if (override) {
-    const forced = resolve(override);
-    // Checked before the file is read: the override bypasses the walk, so
-    // without this it would be the one way past the cutover. An override
-    // inside a `.primitive/` directory IS the old layout, named explicitly.
-    if (basename(dirname(forced)) === ".primitive") {
-      failUnmigratedProject(
-        forced,
-        join(dirname(dirname(forced)), "primitive", "config.json"),
-      );
-    }
-    return existsSync(forced) ? forced : null;
+async function loadResolver() {
+  try {
+    return await import("primitive-admin/vite");
+  } catch (error) {
+    fail(
+      `Could not load ${RESOLVER_MODULE}: ${error.message}`,
+      "Run 'pnpm install' in this app, then deploy again.",
+    );
   }
-  let current = ROOT_DIR;
-  for (;;) {
-    const candidate = join(current, "primitive", "config.json");
-    if (existsSync(candidate)) return candidate;
-    // No anchor here: the old one means an unmigrated project, and the walk
-    // stops rather than resolving whatever project the parent turns out to be.
-    const legacy = join(current, ".primitive", "config.json");
-    if (existsSync(legacy)) failUnmigratedProject(legacy, candidate);
-    const parent = dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
-/** `primitive/config.json`'s project root: the directory holding `primitive/`. */
-function projectRootForConfigPath(configPath) {
-  const dir = dirname(configPath);
-  return basename(dir) === "primitive" ? dirname(dir) : dir;
 }
 
 /**
- * Every machine-local environment in `.primitive/local.json`, validated as the
- * CLI's resolver validates them (`parseLocalEnvironments`): the WHOLE map,
- * before anything is selected, so a tree this script accepts is never one the
- * CLI codegen and the Vite build then refuse. An entry needs non-empty
- * `apiUrl` and `appId` strings and a `tree` naming a committed environment,
- * and may not carry a committed environment's name. No file means none.
+ * Resolves `name` exactly as the build will: through `resolvePrimitiveEnv`,
+ * from this script's project directory, with `name` outranking `PRIMITIVE_ENV`
+ * and the machine's selection. A tree the resolver refuses stops the deploy
+ * with its own message. The pairing check runs on what `name` turned out to
+ * be — and before an unknown name is reported, so a declared pair still gets
+ * the wrong-pair answer for a name that is no environment at all.
+ *
+ * The resolver carries no `iosAppId` and reads an invalid `webUrl` as absent,
+ * while the association document has to refuse both rather than drop it, so
+ * those two fields — and only those — are read raw from the config file the
+ * resolver found, for the resolved committed environment. A machine-local
+ * environment has no web counterpart of its own and gets neither (#4117).
  */
-function readLocalEnvironments(configPath, committed) {
-  const path = join(projectRootForConfigPath(configPath), ".primitive", "local.json");
-  if (!existsSync(path)) return {};
+async function resolveEnvironment(name, deployEnv) {
+  const { resolvePrimitiveEnv, PrimitiveEnvError } = await loadResolver();
 
-  const unreadable = (detail) =>
-    fail(
-      `${LOCAL_STATE_DISPLAY} (${path}) is unreadable: ${detail}.`,
-      `Delete the file or re-run 'primitive env use <name>'.`,
-    );
-  let parsed;
+  let resolved;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
-  } catch (err) {
-    unreadable(err.message);
+    resolved = resolvePrimitiveEnv({ root: ROOT_DIR, primitiveEnv: name });
+  } catch (error) {
+    if (!(error instanceof PrimitiveEnvError)) throw error;
+    if (error.kind === "unknown-environment") assertPairing(deployEnv, { name, local: false });
+    fail(error.message);
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    unreadable("expected a JSON object");
-  }
-  const selected = parsed.selectedEnvironment;
-  if (selected !== undefined && selected !== null && typeof selected !== "string") {
-    unreadable(`"selectedEnvironment" must be a string`);
-  }
+  assertPairing(deployEnv, resolved);
 
-  const raw = parsed.environments;
-  if (raw === undefined) return {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    unreadable(`"environments" must be an object keyed by environment name`);
-  }
-  const committedNames = Object.keys(committed);
-  const badEntry = (name, detail) =>
-    fail(
-      `${LOCAL_STATE_DISPLAY} (${path}): machine-local environment "${name}" ${detail}.`,
-      `Fix or remove the "${name}" entry under "environments" in ${LOCAL_STATE_DISPLAY}.`,
-    );
+  const env = {
+    name: resolved.name,
+    apiUrl: resolved.apiUrl,
+    appId: resolved.appId,
+    appName: resolved.appName,
+    iosAppId: undefined,
+    webUrl: undefined,
+    configPath: resolved.configPath,
+    tree: resolved.tree,
+    local: resolved.local,
+  };
+  if (resolved.local) return env;
 
-  const environments = {};
-  for (const [name, entry] of Object.entries(raw)) {
-    if (!ENVIRONMENT_NAME.test(name)) {
-      badEntry(name, "is not a valid environment name (letters, digits, dashes and underscores, starting with a letter or digit)");
-    }
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) badEntry(name, "must be an object");
-    if (typeof entry.apiUrl !== "string" || !entry.apiUrl.trim()) badEntry(name, `has no "apiUrl" string`);
-    if (typeof entry.appId !== "string" || !entry.appId.trim()) {
-      badEntry(name, `has no "appId" naming the app it selects`);
-    }
-    if (typeof entry.tree !== "string" || !entry.tree.trim()) {
-      badEntry(name, `has no "tree" naming the committed environment whose configuration tree it uses`);
-    }
-    const tree = entry.tree.trim();
-    if (Object.hasOwn(committed, name)) {
-      badEntry(
-        name,
-        "has the name of a committed environment in primitive/config.json; a machine-local environment needs a name of its own",
-      );
-    }
-    if (!Object.hasOwn(committed, tree)) {
-      badEntry(
-        name,
-        `has "tree": "${tree}", which is not an environment in primitive/config.json (available: ${committedNames.join(", ") || "(none)"})`,
-      );
-    }
-    environments[name] = {
-      apiUrl: entry.apiUrl.trim().replace(/\/$/, ""),
-      appId: entry.appId.trim(),
-      appName: typeof entry.appName === "string" ? entry.appName : undefined,
-      tree,
-      path,
-    };
-  }
-  return environments;
-}
-
-/**
- * Reads the environment identity for `name`, failing loudly on anything odd:
- * a committed environment in `primitive/config.json`, else a machine-local
- * one in `.primitive/local.json`. `checkPairing` is called with what `name`
- * turned out to be, before that environment's own fields are judged.
- */
-function readPrimitiveEnvironment(name, checkPairing) {
-  const configPath = findProjectConfigPath();
-  if (!configPath) {
-    // The remedy names `primitive init` and nothing else (#3154): `env add`
-    // now requires a project config to already exist, so offering it here
-    // would send the reader at a command this very failure blocks.
-    fail(
-      "No primitive/config.json found for this project.",
-      "It is the single source of truth for the backend URL and app ID.",
-      "Run 'primitive init' to create one.",
-    );
-  }
-
-  let config;
-  try {
-    config = JSON.parse(readFileSync(configPath, "utf-8"));
-  } catch (err) {
-    fail(`Could not parse ${configPath}: ${err.message}`);
-  }
-
-  if (config?.version !== CONFIG_VERSION) {
-    fail(
-      `${configPath} has version ${config?.version}, but this script understands version ${CONFIG_VERSION}.`,
-      "Upgrade the Primitive CLI and this template together.",
-    );
-  }
-  if (!config.environments || typeof config.environments !== "object") {
-    fail(`${configPath} has no "environments" object.`);
-  }
-
-  const locals = readLocalEnvironments(configPath, config.environments);
-  const entry = Object.hasOwn(config.environments, name) ? config.environments[name] : undefined;
-  if (!entry) {
-    const local = Object.hasOwn(locals, name) ? locals[name] : undefined;
-    if (local) {
-      checkPairing({ name, local: true, tree: local.tree });
-      // A child has no web counterpart of its own, so no association
-      // document names it (#4117: a local entry's webUrl/iosAppId are not read).
-      return {
-        name,
-        apiUrl: local.apiUrl,
-        appId: local.appId,
-        appName: local.appName,
-        iosAppId: undefined,
-        webUrl: undefined,
-        configPath,
-        localPath: local.path,
-        tree: local.tree,
-        local: true,
-      };
-    }
-    checkPairing({ name, local: false });
-    const available =
-      [...Object.keys(config.environments), ...Object.keys(locals).map((n) => `${n} (local)`)].join(", ") ||
-      "(none)";
-    fail(
-      `Primitive environment "${name}" is not defined in ${configPath} or ${LOCAL_STATE_DISPLAY}.`,
-      `Available: ${available}`,
-    );
-  }
-  checkPairing({ name, local: false });
-  if (typeof entry.apiUrl !== "string" || !entry.apiUrl) {
-    fail(`Primitive environment "${name}" has no "apiUrl" in ${configPath}.`);
-  }
-  // Typed, not merely present: the schema says these are strings, and every
-  // reader treats a non-string or blank value as naming no app at all. One
-  // would otherwise reach wrangler as `--var APP_ID:[object Object]`.
-  //
-  // The remedy is the canonical one (#3152): NOT `primitive env add <name>`,
-  // which refuses an environment name that already exists, and no command that
-  // has to run inside a project whose config the CLI itself now rejects.
-  if (typeof entry.appId !== "string" || !entry.appId.trim()) {
-    fail(
-      `Primitive environment "${name}" in ${configPath} has no "appId".`,
-      `Every environment names exactly one app — add "appId": "<app-id>" to that environment in primitive/config.json.`,
-      `Find the app id in the Primitive admin UI, with 'primitive apps list' run from a directory outside this project,`,
-      `or as the residual "currentAppId" in .primitive/credentials.json if this environment was ever pointed at an app`,
-      `by the retired per-machine app selection.`,
-    );
-  }
+  // The resolver has already read and validated this file; this reads it
+  // again only for the two fields it does not carry.
+  const config = JSON.parse(readFileSync(resolved.configPath, "utf-8"));
+  const entry = Object.hasOwn(config.environments, resolved.name) ? config.environments[resolved.name] : {};
+  const configPath = resolved.configPath;
 
   // The iOS half of this environment (#3081). Both fields or neither: the
   // association document naming the app is served by the web app, so an
   // `iosAppId` with no `webUrl` names an app for a domain nothing here knows.
-  let iosAppId;
-  let webUrl;
   if (entry.iosAppId !== undefined) {
     const appIdProblem = iosAppIdProblem(entry.iosAppId);
     if (appIdProblem) {
@@ -486,7 +334,7 @@ function readPrimitiveEnvironment(name, checkPairing) {
         "and passkeys fail silently — which is why this is an error and not a warning.",
       );
     }
-    iosAppId = entry.iosAppId.trim();
+    const iosAppId = entry.iosAppId.trim();
     if (entry.webUrl === undefined || (typeof entry.webUrl === "string" && !entry.webUrl.trim())) {
       fail(
         `Primitive environment "${name}" sets "iosAppId" but no "webUrl" in ${configPath}.`,
@@ -508,20 +356,10 @@ function readPrimitiveEnvironment(name, checkPairing) {
         "reads as no web counterpart at all.",
       );
     }
-    webUrl = new URL(entry.webUrl.trim()).origin;
+    env.iosAppId = iosAppId;
+    env.webUrl = new URL(entry.webUrl.trim()).origin;
   }
-
-  return {
-    name,
-    apiUrl: entry.apiUrl.replace(/\/$/, ""),
-    appId: entry.appId.trim(),
-    appName: typeof entry.appName === "string" ? entry.appName : undefined,
-    iosAppId,
-    webUrl,
-    configPath,
-    tree: name,
-    local: false,
-  };
+  return env;
 }
 
 /**
@@ -933,9 +771,8 @@ async function main() {
   assertPassthroughIsSafe(args.passthrough);
   assertNoIdentityOverrides(args.deployEnv);
 
-  const env = readPrimitiveEnvironment(args.primitiveEnv, (resolved) =>
-    assertPairing(args.deployEnv, resolved),
-  );
+  // After the checks above, which need nothing installed and no config.
+  const env = await resolveEnvironment(args.primitiveEnv, args.deployEnv);
   const preview = args.previewAlias !== null;
   // Decided before anything is printed or built: every refusal in here is a
   // wrong or stale association document, which fails silently once Apple has

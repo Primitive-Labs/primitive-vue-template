@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Regenerate this app's generated code from its configuration tree — the
- * committed `primitive/<env>/` of the environment the CLI would use:
+ * committed `primitive/<env>/` named by `codegenEnvironment` in
+ * `primitive/config.json`, or, without that key, the environment the CLI
+ * would use:
  *
  *   - `functions/*.toml` → `primitive functions codegen`, the typed client
  *     invokers in `src/types/generated/functions/`. It also runs for db3
@@ -15,23 +17,33 @@
  *     schema-defs module is there, each run gets `--schema-defs-import`
  *     naming it.
  *
- * Which types generate models: every type file of the environment, unless a
+ * Which types generate models: every type file of the codegen tree, unless a
  * `bao-codegen.json` beside this client's `package.json` names them:
  *
  *   { "types": ["notes", "contacts"] }
  *
- * A name is a type file's name without `.toml`, looked up in the selected
- * environment's `db3-types/`. `{}` generates every type; `[]`, none. An
+ * A name is a type file's name without `.toml`, looked up in the codegen
+ * tree's `db3-types/`. `{}` generates every type; `[]`, none. An
  * unselected type's generated `src/models/<type>/` is removed like a deleted
  * type's. A name with no type file, or a file of any other shape, stops
  * codegen before it runs or writes anything.
  *
- * The environment is resolved by `resolvePrimitiveEnv` from
- * `primitive-admin/vite`, the CLI's own resolver: PRIMITIVE_ENV, then this
- * machine's `primitive env use` selection, then `defaultEnvironment`, then a
- * sole environment, walking up to the nearest `primitive/config.json` (one app
- * with several clients keeps it at the repository root). No config anywhere is
- * a scaffold that is not a project yet: nothing to generate.
+ * The tree is resolved by `resolvePrimitiveCodegenTree` from
+ * `primitive-admin/vite`, the CLI's own resolver, walking up to the nearest
+ * `primitive/config.json` (one app with several clients keeps it at the
+ * repository root):
+ *
+ *   - `"codegenEnvironment": "<env>"` names the tree, whatever environment the
+ *     build targets. An app with several trees (`alpha`, and `prod` as a
+ *     release copy of it) sets it so every build configuration generates the
+ *     same files, and the CLI is run as `primitive --env <env> functions
+ *     codegen` so it reads the same tree. The Swift template honours the same
+ *     key.
+ *   - Without it: PRIMITIVE_ENV, then this machine's `primitive env use`
+ *     selection, then `defaultEnvironment`, then a sole environment.
+ *
+ * No config anywhere is a scaffold that is not a project yet: nothing to
+ * generate.
  *
  * Commands run FROM THIS DIRECTORY: the output paths are client-relative, and
  * `pnpm codegen` puts this package's `js-bao-codegen-v2` on PATH.
@@ -165,8 +177,11 @@ function projectConfigInReach() {
   }
 }
 
-/** The environment the CLI would use, or null when this is not a project yet. */
-async function resolveEnvironment() {
+/**
+ * The tree codegen reads — `{ tree, projectRoot, pinned }`, `pinned` when
+ * `codegenEnvironment` chose it — or null when this is not a project yet.
+ */
+async function resolveCodegenTree() {
   if (!projectConfigInReach()) return null;
   let vite;
   try {
@@ -177,8 +192,16 @@ async function resolveEnvironment() {
     );
     process.exit(1);
   }
+  if (typeof vite.resolvePrimitiveCodegenTree !== "function") {
+    console.error(
+      "Error: the installed primitive-admin is too old for this codegen script: its " +
+        "primitive-admin/vite has no resolvePrimitiveCodegenTree. Update primitive-admin " +
+        "(pnpm add -D primitive-admin@latest), then run `pnpm codegen` again."
+    );
+    process.exit(1);
+  }
   try {
-    return vite.resolvePrimitiveEnv({ root: process.cwd() });
+    return vite.resolvePrimitiveCodegenTree({ root: process.cwd() });
   } catch (error) {
     if (error instanceof vite.PrimitiveEnvError) {
       if (error.kind === "missing-config") return null;
@@ -254,9 +277,9 @@ function removeStaleModelDirs(types) {
   }
 }
 
-const environment = await resolveEnvironment();
-if (environment) {
-  const tree = join(environment.projectRoot, "primitive", environment.tree);
+const codegen = await resolveCodegenTree();
+if (codegen) {
+  const tree = join(codegen.projectRoot, "primitive", codegen.tree);
 
   // The types to generate, settled before anything runs or is written.
   const typesDir = join(tree, "db3-types");
@@ -291,9 +314,17 @@ if (environment) {
     jsonFieldsPossible ||
     existsSync(SCHEMA_DEFS_MODULE)
   ) {
+    // Pinned: the CLI reads the same tree, whatever environment it would
+    // select on its own (and whatever version of it is installed).
     run(
       "primitive",
-      ["functions", "codegen", "-o", FUNCTIONS_OUT],
+      [
+        ...(codegen.pinned ? ["--env", codegen.tree] : []),
+        "functions",
+        "codegen",
+        "-o",
+        FUNCTIONS_OUT,
+      ],
       "Install the CLI with: pnpm add -g primitive-admin   (or: npm install -g primitive-admin)"
     );
   }

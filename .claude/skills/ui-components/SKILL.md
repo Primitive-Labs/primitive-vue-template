@@ -33,7 +33,14 @@ modifying user-facing components.
 ## shadcn-vue & Component Library
 
 - ALWAYS use shadcn-vue components without modification if possible.
-- ALWAYS install needed shadcn-vue components if they are not available in the current project, ONLY using the command line installation tool: `pnpm dlx shadcn-vue@latest add [COMPONENT NAME]`
+- ALWAYS install needed shadcn-vue components if they are not available in the current project, ONLY using the project's pinned command line installation tool: `pnpm exec shadcn-vue add [COMPONENT NAME]`
+- ALWAYS run this post-add step right after `shadcn-vue add`. The live registry currently ships components that import `cn` from the unrelated npm package `cn` and adds that package as a dependency; the project's `cn` lives in `@/lib/utils`:
+  ```bash
+  for f in $(grep -rlE "from ['\"]cn['\"]" src/components/ui); do
+    perl -pi -e 's{from (["\x27])cn\1}{from $1\@/lib/utils$1}' "$f"
+  done
+  if grep -q '"cn":' package.json; then pnpm remove cn; fi
+  ```
 - NEVER build components from scratch. If a default shadcn-vue component does not meet the project needs, create new components by composing shadcn-vue components.
 - NEVER modify code in `/src/components/ui/`. These are library-installed components.
 
