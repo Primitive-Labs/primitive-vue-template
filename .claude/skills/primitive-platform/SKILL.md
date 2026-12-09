@@ -61,6 +61,10 @@ primitive guides get <topic>           # the topic's default variant
 3. Never guess an API. If the guide you have does not answer the question, fetch the related
    guides it links before inventing anything. If none does, it is a platform gap: see "The
    platform feedback doc" below.
+   Never use a rule set to control access: rule sets and the `primitive rule-sets` commands are
+   deprecated, and no rule set is evaluated. Use the `access-control` guide's models instead.
+   `config push` refuses any file under `rule-sets/`; delete them, and `config push --prune`
+   removes the rule sets an app stores.
 4. Before running a `primitive` command that changes server state, read the `Env | App | Server`
    header every command prints and confirm it names the environment you intend. The
    `configuration` guide explains projects and environments.

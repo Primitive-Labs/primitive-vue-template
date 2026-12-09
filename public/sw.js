@@ -471,10 +471,16 @@ async function handleProxy(request, family, attempt = 0) {
   const apiBase = STATE.apiBaseUrl
     ? new URL(STATE.apiBaseUrl)
     : new URL(requestUrl.origin);
+  // `retainLocal=false` asks that no copy be kept. The parameter is the
+  // worker's alone: it is never sent upstream and is not part of the key.
+  const noCopy = requestUrl.searchParams.get("retainLocal") === "false";
   const upstreamUrl = new URL(
     `${requestUrl.pathname}${requestUrl.search}`,
     apiBase.origin
   );
+  if (upstreamUrl.searchParams.has("retainLocal")) {
+    upstreamUrl.searchParams.delete("retainLocal");
+  }
 
   const canonicalKey = buildCanonicalKey(apiBase.origin, requestUrl.pathname);
   const metadata = extractDispositionMetadata(requestUrl);
@@ -515,9 +521,19 @@ async function handleProxy(request, family, attempt = 0) {
       canonicalKey,
       metadata: effectiveMetadata,
       identity,
+      noCopy,
       current,
       restart,
     });
+  }
+
+  // A documents download sent with fetch cache mode `no-store` stores
+  // nothing. The client's own read that keeps no copy (`no-store` with the
+  // client's Authorization) is forwarded with the token and reads no copy
+  // either; a page's own `no-store` request is still served a copy present.
+  const noStore = request.cache === "no-store";
+  if (noStore && request.headers.has("Authorization")) {
+    return fetch(upstreamRequest(request, upstreamUrl, token));
   }
 
   const cache = await caches.open(identity.cacheName);
@@ -536,7 +552,7 @@ async function handleProxy(request, family, attempt = 0) {
   }
 
   const sanitized = stripDisposition(upstream);
-  if (current()) {
+  if (current() && !noCopy && !noStore) {
     try {
       await cache.put(canonicalRequest, sanitized.clone());
     } catch (err) {
@@ -549,7 +565,7 @@ async function handleProxy(request, family, attempt = 0) {
 
 /** A db3 or bucket download, under the cache rules. */
 async function handleCachedBlob(request, family, ctx) {
-  const { token, upstreamUrl, canonicalKey, metadata, identity, current, restart } = ctx;
+  const { token, upstreamUrl, canonicalKey, metadata, identity, noCopy, current, restart } = ctx;
   const db3Id = family === "db3" ? db3IdOf(new URL(canonicalKey).pathname) : null;
   const dropsAtStart = db3Id ? DB3_DROPS.get(db3Id) ?? 0 : 0;
   // Nothing is stored once the db3 was dropped or the identity changed.
@@ -575,7 +591,7 @@ async function handleCachedBlob(request, family, ctx) {
     const upstream = await fetch(upstreamRequest(request, upstreamUrl, token));
     if (upstream.status !== 200) return upstream;
     const sanitized = stripDisposition(upstream);
-    await keepCopy(cache, canonicalRequest, sanitized, mayStore);
+    if (!noCopy) await keepCopy(cache, canonicalRequest, sanitized, mayStore);
     return blobAnswer(sanitized, family, metadata);
   }
 

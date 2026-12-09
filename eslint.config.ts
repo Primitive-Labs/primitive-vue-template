@@ -21,11 +21,15 @@ export default defineConfigWithVueTs(
 
   // `primitive/` is the configuration tree: `config push` writes the CLI's
   // declarations for server functions there, which are not this app's code.
+  // `.primitive/` is the CLI's local state, including the backups
+  // `config pull` takes of `primitive/<env>/`. Flat config does not read
+  // `.gitignore`, so both are listed here.
   globalIgnores([
     "**/dist/**",
     "**/dist-ssr/**",
     "**/coverage/**",
     "primitive/**",
+    ".primitive/**",
   ]),
 
   pluginVue.configs["flat/essential"],
