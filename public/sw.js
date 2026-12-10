@@ -471,10 +471,16 @@ async function handleProxy(request, family, attempt = 0) {
   const apiBase = STATE.apiBaseUrl
     ? new URL(STATE.apiBaseUrl)
     : new URL(requestUrl.origin);
+  // `retainLocal=false` asks that no copy be kept. The parameter is the
+  // worker's alone: it is never sent upstream and is not part of the key.
+  const noCopy = requestUrl.searchParams.get("retainLocal") === "false";
   const upstreamUrl = new URL(
     `${requestUrl.pathname}${requestUrl.search}`,
     apiBase.origin
   );
+  if (upstreamUrl.searchParams.has("retainLocal")) {
+    upstreamUrl.searchParams.delete("retainLocal");
+  }
 
   const canonicalKey = buildCanonicalKey(apiBase.origin, requestUrl.pathname);
   const metadata = extractDispositionMetadata(requestUrl);
@@ -515,9 +521,19 @@ async function handleProxy(request, family, attempt = 0) {
       canonicalKey,
       metadata: effectiveMetadata,
       identity,
+      noCopy,
       current,
       restart,
     });
+  }
+
+  // A documents download sent with fetch cache mode `no-store` stores
+  // nothing. The client's own read that keeps no copy (`no-store` with the
+  // client's Authorization) is forwarded with the token and reads no copy
+  // either; a page's own `no-store` request is still served a copy present.
+  const noStore = request.cache === "no-store";
+  if (noStore && request.headers.has("Authorization")) {
+    return fetch(upstreamRequest(request, upstreamUrl, token));
   }
 
   const cache = await caches.open(identity.cacheName);
@@ -536,7 +552,7 @@ async function handleProxy(request, family, attempt = 0) {
   }
 
   const sanitized = stripDisposition(upstream);
-  if (current()) {
+  if (current() && !noCopy && !noStore) {
     try {
       await cache.put(canonicalRequest, sanitized.clone());
     } catch (err) {
@@ -549,7 +565,7 @@ async function handleProxy(request, family, attempt = 0) {
 
 /** A db3 or bucket download, under the cache rules. */
 async function handleCachedBlob(request, family, ctx) {
-  const { token, upstreamUrl, canonicalKey, metadata, identity, current, restart } = ctx;
+  const { token, upstreamUrl, canonicalKey, metadata, identity, noCopy, current, restart } = ctx;
   const db3Id = family === "db3" ? db3IdOf(new URL(canonicalKey).pathname) : null;
   const dropsAtStart = db3Id ? DB3_DROPS.get(db3Id) ?? 0 : 0;
   // Nothing is stored once the db3 was dropped or the identity changed.
@@ -575,7 +591,7 @@ async function handleCachedBlob(request, family, ctx) {
     const upstream = await fetch(upstreamRequest(request, upstreamUrl, token));
     if (upstream.status !== 200) return upstream;
     const sanitized = stripDisposition(upstream);
-    await keepCopy(cache, canonicalRequest, sanitized, mayStore);
+    if (!noCopy) await keepCopy(cache, canonicalRequest, sanitized, mayStore);
     return blobAnswer(sanitized, family, metadata);
   }
 
@@ -720,19 +736,57 @@ function sameCopy(a, b) {
 }
 
 /**
+ * Read `response`'s body through a reader, giving up once more than
+ * `limit` bytes have arrived: answers the bytes, or null (the read is
+ * cancelled) when the body is over the limit. Holds at most the limit plus
+ * one chunk.
+ */
+async function readWithin(response, limit) {
+  if (!response.body) return new ArrayBuffer(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      // Not awaited: a clone's cancel settles only once the page's copy of
+      // the body is read too, and the page's response waits on this.
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body.buffer;
+}
+
+/** The over-limit answer: keep nothing, and drop the entry under `key` unless a queued upload holds it. */
+async function dropOverLimit(cache, key, mayStore) {
+  if (!mayStore()) return;
+  try {
+    if (!(await heldByUpload(cache, key))) await cache.delete(key);
+  } catch {}
+}
+
+/**
  * Store `response` as the confirmed copy now, unless it is over 10 MB, or
  * `mayStore()` says its db3 was dropped or the identity changed meanwhile.
- * An entry a queued upload wrote meanwhile is left as it is; with `expected`
- * (a 304's copy), so is an entry that is no longer that copy.
+ * A declared `Content-Length` over 10 MB is not read at all; any other body
+ * is read and counted, and dropped once it passes 10 MB. An entry a queued
+ * upload wrote meanwhile is left as it is; with `expected` (a 304's copy),
+ * so is an entry that is no longer that copy.
  */
 async function keepCopy(cache, key, response, mayStore, expected) {
   const length = Number(response.headers.get("Content-Length"));
   if (Number.isFinite(length) && length > MAX_CACHED_BYTES) {
-    if (mayStore()) {
-      try {
-        if (!(await heldByUpload(cache, key))) await cache.delete(key);
-      } catch {}
-    }
+    await dropOverLimit(cache, key, mayStore);
     return;
   }
   if (!mayStore()) return;
@@ -741,7 +795,11 @@ async function keepCopy(cache, key, response, mayStore, expected) {
     headers.delete("Content-Disposition");
     headers.delete(UPLOAD_PENDING);
     headers.set(CONFIRMED_AT, String(Date.now()));
-    const body = await response.clone().arrayBuffer();
+    const body = await readWithin(response.clone(), MAX_CACHED_BYTES);
+    if (body === null) {
+      await dropOverLimit(cache, key, mayStore);
+      return;
+    }
     const now = await cache.match(key);
     if (now && now.headers.get(UPLOAD_PENDING)) return;
     if (expected && (!now || !sameCopy(now, expected))) return;
