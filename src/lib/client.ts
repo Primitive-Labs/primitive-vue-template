@@ -46,8 +46,9 @@ function isLocalHost(): boolean {
 
 /**
  * Store the client options. Call once, before anything awaits
- * `getAppClient()`. Missing identity fields are logged: they come from
- * `primitive/config.json` through the `primitiveEnv()` Vite plugin.
+ * `getAppClient()`. Missing identity fields are logged: the app reads them
+ * from `/__primitive/app.json` on its origin, which `pnpm build`
+ * (`primitiveBuild()`) writes from `primitive/config.json`.
  */
 export function initializeAppClient(clientOptions: JsBaoClientOptions): void {
   const missing = (["appId", "apiUrl", "wsUrl"] as const).filter(
@@ -56,8 +57,9 @@ export function initializeAppClient(clientOptions: JsBaoClientOptions): void {
   if (missing.length > 0) {
     logger.error(
       `Missing client configuration: ${missing.join(", ")}. These come from ` +
-        "primitive/config.json through the primitiveEnv() Vite plugin: check " +
-        "that the project has one and that an environment is selected " +
+        "/__primitive/app.json on the app's origin, which `pnpm build` " +
+        "(primitiveBuild()) writes from primitive/config.json: check that the " +
+        "project has one and that an environment is selected " +
         "(`primitive env list`, then `primitive env use <name>`)."
     );
   }

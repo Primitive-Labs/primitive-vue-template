@@ -1,0 +1,7 @@
+# Makes this directory its own pnpm project, so `pnpm install` here installs
+# Wrangler here and not the app above it. Wrangler's runtime needs its build
+# scripts to run.
+allowBuilds:
+  esbuild: true
+  workerd: true
+  sharp: false

@@ -15,8 +15,8 @@
  *     `RouteLocationRaw`.
  *
  * The two axes compose: a route can require sign-in, then run an
- * additional check against the signed-in user (e.g. a role, or a custom
- * rule).
+ * additional check against the signed-in user (a custom rule on the
+ * user's profile).
  *
  * `authCheck` only runs after the sign-in gate — it never sees an
  * unauthenticated user. A predicate that throws is treated as a
@@ -46,10 +46,6 @@ export interface AuthContext {
   user: UserProfile;
   /** True if the user is signed in. Always true inside `authCheck`. */
   isMember: boolean;
-  /** True if the user has the `admin` app role. */
-  isAdmin: boolean;
-  /** Whether the user has the given app role (e.g. "admin", "member"). */
-  hasRole(role: string): boolean;
 }
 
 /**
@@ -98,8 +94,6 @@ function buildAuthContext(user: ReturnType<typeof useUserStore>): AuthContext {
   return {
     user: profile,
     isMember: true,
-    isAdmin: user.isAdmin,
-    hasRole: (role) => profile.appRole === role,
   };
 }
 
@@ -142,7 +136,6 @@ export function createPrimitiveRouter(
       userState: {
         isInitialized: user.isInitialized,
         isAuthenticated: user.isAuthenticated,
-        isAdmin: user.isAdmin,
       },
     });
 

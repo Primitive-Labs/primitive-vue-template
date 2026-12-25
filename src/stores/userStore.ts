@@ -25,7 +25,7 @@ import {
   googleWebClientAvailable,
 } from "js-bao-wss-client";
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { ref } from "vue";
 import { getAppClient } from "../lib/client";
 import { getPendingInviteToken, settleInviteToken } from "../lib/inviteToken";
 import { inviteTokenAfterSignIn } from "../lib/inviteLanding";
@@ -194,13 +194,6 @@ export const useUserStore = defineStore("user", () => {
    * blank form.
    */
   const authConfigError = ref<string | null>(null);
-
-  /**
-   * Whether the current user has admin privileges.
-   */
-  const isAdmin = computed(() =>
-    Boolean(isAuthenticated.value && currentUser.value?.appRole === "admin")
-  );
 
   // ---------------------------------------------------------------------------
   // Initialization
@@ -1053,9 +1046,6 @@ export const useUserStore = defineStore("user", () => {
     isInitialized,
     authConfig,
     authConfigError,
-
-    // getters
-    isAdmin,
 
     // actions
     initialize,

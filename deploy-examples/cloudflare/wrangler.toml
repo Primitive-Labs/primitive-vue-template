@@ -1,0 +1,13 @@
+# The app's Worker on Cloudflare: the auth proxy in front of the build.
+# `primitive init` fills in `name`; the README has the steps.
+name = "__PRIMITIVE_WORKER_NAME__"
+main = "worker.js"
+compatibility_date = "2025-06-12"
+
+[assets]
+# What `pnpm build` wrote, two directories up.
+directory = "../../dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+# The Worker answers these paths; every other file is served without running it.
+run_worker_first = ["/__primitive/*", "/.well-known/apple-app-site-association"]

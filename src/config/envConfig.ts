@@ -5,16 +5,15 @@ import type { LogLevel } from "@/lib/logger";
 import { APP_VERSION } from "@/lib/appUpdate";
 import { getDatabaseConfig } from "./storage";
 import {
-  loadHostedConfig,
+  performanceReportingEnabled,
+  withPerformanceReporting,
+} from "./performanceReporting";
+import {
+  loadAppJson,
   refreshProxyOption,
-  type HostedConfig,
-} from "./hostedConfig";
-
-/**
- * True in a hosted build (`pnpm build:hosted`, Vite mode `hosted`). Such a
- * build holds no app identity: `loadIdentity()` reads it from the origin.
- */
-export const IS_HOSTED_BUILD = import.meta.env.MODE === "hosted";
+  type AppJson,
+  type LoadedAppJson,
+} from "./appJson";
 
 /**
  * Path on the app's own origin that renders the OAuth / magic-link callback.
@@ -54,69 +53,72 @@ export function resolveOauthRedirectUri(): string {
   }
 }
 
-// Raw environment-derived config shared between router, client, and logging.
-// In a hosted build the identity fields start empty and `loadIdentity()`
-// fills them from the origin before the client options are built.
+// Config shared between router, client, and logging. The identity fields
+// start empty: the build holds no app identity, and `loadIdentity()` fills
+// them from the origin's /__primitive/app.json before the client is created.
 export const config = {
-  appName: import.meta.env.VITE_APP_NAME ?? "Primitive Template App",
-  appId: IS_HOSTED_BUILD ? "" : import.meta.env.VITE_APP_ID,
-  apiUrl: IS_HOSTED_BUILD ? "" : import.meta.env.VITE_API_URL,
-  wsUrl: IS_HOSTED_BUILD ? "" : import.meta.env.VITE_WS_URL,
+  /** The name the app shows: VITE_APP_NAME in .env, which `primitive init` sets. */
+  appName: import.meta.env.VITE_APP_NAME || "Primitive Template App",
+  appId: "",
+  apiUrl: "",
+  wsUrl: "",
   oauthRedirectUri: resolveOauthRedirectUri(),
-  enableAuthProxy: import.meta.env.VITE_ENABLE_AUTH_PROXY === "true",
   logLevel: import.meta.env.VITE_LOG_LEVEL,
-  /** What the origin served at /__primitive/config.json, in a hosted build. */
-  hosted: null as HostedConfig | null,
+  /** What the origin answered at /__primitive/app.json. */
+  appJson: null as AppJson | null,
 };
 
 /**
- * Fill in the app's identity before the client is created. Every build but a
- * hosted one already has it, baked in by `primitiveEnv()`, and returns at
- * once. A hosted build fetches `/__primitive/config.json` from its own origin
- * and rejects with a `HostedConfigError` when the origin does not serve one.
+ * Fill in the app's identity before the client is created: fetch
+ * `/__primitive/app.json` from the page's own origin. Resolves with what the
+ * app started from (the origin's answer, or the stored one when the request
+ * failed outright); rejects with an `AppJsonError` when the origin does not
+ * answer a valid file.
  */
-export async function loadIdentity(): Promise<void> {
-  if (!IS_HOSTED_BUILD) return;
-  const hosted = await loadHostedConfig();
-  config.hosted = hosted;
-  config.appId = hosted.appId;
-  config.apiUrl = hosted.apiUrl;
-  config.wsUrl = hosted.wsUrl;
+export async function loadIdentity(): Promise<LoadedAppJson> {
+  const loaded = await loadAppJson();
+  config.appJson = loaded.appJson;
+  config.appId = loaded.appJson.appId;
+  config.apiUrl = loaded.appJson.apiUrl;
+  config.wsUrl = loaded.appJson.wsUrl;
+  return loaded;
 }
 
 /**
  * The client options `main.ts` hands `initializeAppClient`, once
- * `loadIdentity()` has run: the environment's identity, the callback URL, session storage and the refresh proxy, the log
+ * `loadIdentity()` has run: the origin's identity, the callback URL, session storage and the refresh proxy, the log
  * level, the app's `package.json` version (`appVersion`), the generated models (`@/models`, rewritten by `pnpm codegen`
- * from `primitive/<env>/db3-types/`), and where db3s are kept on the device
- * (`./storage.ts`).
+ * from `primitive/<env>/db3-types/`), where db3s are kept on the device
+ * (`./storage.ts`), and `performanceReporting: true` when the project
+ * answered yes in primitive/config.json (`./performanceReporting.ts`).
  */
 export function getJsBaoConfig(): JsBaoClientOptions {
-  // A hosted build signs in through the origin's proxy at /__primitive; any
-  // other build through the self-hosted Worker's /proxy when enabled.
-  const refreshProxy = refreshProxyOption({
-    hosted: config.hosted,
-    enableAuthProxy: config.enableAuthProxy,
-    pageOrigin: typeof window !== "undefined" ? window.location.origin : "",
-  });
+  // Sign-in goes through the origin's proxy when app.json names one, and to
+  // the API directly when it does not.
+  const refreshProxy = config.appJson
+    ? refreshProxyOption(config.appJson)
+    : undefined;
   const auth = {
     persistJwtInStorage: true,
     ...(refreshProxy ? { refreshProxy } : {}),
   };
 
-  return {
-    appId: config.appId,
-    apiUrl: config.apiUrl,
-    wsUrl: config.wsUrl,
-    oauthRedirectUri: config.oauthRedirectUri,
-    auth,
-    logLevel: getLogLevel(),
-    models: allModels,
-    databaseConfig: getDatabaseConfig(),
-    // The app's package.json version, stamped in by vite-plugins/appVersion.ts;
-    // undefined when package.json has none.
-    ...(APP_VERSION ? { appVersion: APP_VERSION } : {}),
-  };
+  return withPerformanceReporting<JsBaoClientOptions>(
+    {
+      appId: config.appId,
+      apiUrl: config.apiUrl,
+      wsUrl: config.wsUrl,
+      oauthRedirectUri: config.oauthRedirectUri,
+      auth,
+      logLevel: getLogLevel(),
+      models: allModels,
+      databaseConfig: getDatabaseConfig(),
+      // The app's package.json version, stamped in by vite-plugins/appVersion.ts;
+      // undefined when package.json has none.
+      ...(APP_VERSION ? { appVersion: APP_VERSION } : {}),
+    },
+    performanceReportingEnabled()
+  );
 }
 
 const VALID_LOG_LEVELS: LogLevel[] = ["debug", "info", "warn", "error", "none"];
@@ -135,26 +137,4 @@ export function getLogLevel(): LogLevel {
 
   const normalized = raw.toLowerCase().trim() as LogLevel;
   return VALID_LOG_LEVELS.includes(normalized) ? normalized : "warn";
-}
-
-// Validate required configuration (dev aid). oauthRedirectUri is intentionally
-// omitted — it always resolves to a value (defaulting to the running origin).
-// A hosted build has no identity until `loadIdentity()` runs, so it is not
-// checked here.
-const requiredVars = ["appId", "apiUrl", "wsUrl"] as const;
-const missingVars = IS_HOSTED_BUILD
-  ? []
-  : requiredVars.filter((key) => !config[key]);
-
-if (missingVars.length > 0) {
-  console.error("Missing required Primitive configuration:", missingVars);
-
-  // These come from the selected Primitive environment in
-  // primitive/config.json, filled in at build time by the primitiveEnv()
-  // Vite plugin — not from a .env file.
-  console.error(
-    "appId / apiUrl / wsUrl come from primitive/config.json. Check that the " +
-      "project has one and that an environment is selected: " +
-      "`primitive env list`, then `primitive env use <name>`."
-  );
 }

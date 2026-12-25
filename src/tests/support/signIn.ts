@@ -2,11 +2,11 @@
 /**
  * Sign the test account in from a `pnpm test` run.
  *
- * `signIn()` starts the app's client (`@/lib/client`) for the app this build
- * resolved (the `VITE_*` identity the `primitiveEnv()` plugin fills in from
- * `primitive/config.json`) and signs in `PRIMITIVE_TEST_EMAIL` with the fixed
- * code `000000`, so code under `src/lib/` that awaits `getAppClient()` runs
- * as the test user. That
+ * `signIn()` starts the app's client (`@/lib/client`) for the app the selected
+ * Primitive environment names (`resolvePrimitiveEnv()` from
+ * `primitive-admin/vite`, reading `primitive/config.json` as `pnpm build`
+ * does) and signs in `PRIMITIVE_TEST_EMAIL` with the fixed code `000000`, so
+ * code under `src/lib/` that awaits `getAppClient()` runs as the test user. That
  * address must be a `+primitivetest` derivative of a base the app lists in
  * `testAccountBaseEmails` (e.g. `you+primitivetest@example.com` for
  * `you@example.com`): no email is sent.
@@ -20,6 +20,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { JsBaoClient } from "js-bao-wss-client";
+import { resolvePrimitiveEnv } from "primitive-admin/vite";
 import {
   disconnectAppClient,
   getAppClient,
@@ -63,11 +64,14 @@ export async function signIn(): Promise<{
     );
   }
   const database = databaseConfig();
+  // The app's identity, as the build resolves it: PRIMITIVE_ENV, then this
+  // machine's `primitive env use`, then the config's defaultEnvironment.
+  const { appId, apiUrl, wsUrl } = resolvePrimitiveEnv();
   await disconnectAppClient();
   initializeAppClient({
-    appId: import.meta.env.VITE_APP_ID,
-    apiUrl: import.meta.env.VITE_API_URL,
-    wsUrl: import.meta.env.VITE_WS_URL,
+    appId,
+    apiUrl,
+    wsUrl,
     // The tests need no persisted session, and the in-memory store needs no
     // native module (the app's install does not build better-sqlite3).
     storageConfig: { type: "memory" },
