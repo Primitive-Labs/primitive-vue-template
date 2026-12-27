@@ -69,6 +69,33 @@ primitive config push --only app                 # the selected environment
 primitive --env <name> config push --only app    # the environment you built with --env <name>
 ```
 
+## Count sign-in limits per user
+
+Primitive limits failed sign-ins per address, and every request through this
+Worker reaches it from Cloudflare's address, so without this step 20 failures
+in an hour refuse sign-in for all your users. Store one secret in two places,
+the app and the Worker:
+
+```bash
+SECRET="pap_$(openssl rand -hex 32)"
+primitive secrets set PRIMITIVE_AUTH_PROXY_SECRET --value "$SECRET"    # add --env <name> for another environment
+cd deploy-examples/cloudflare
+printf %s "$SECRET" | pnpm exec wrangler secret put PRIMITIVE_AUTH_PROXY_SECRET
+cd ../..
+```
+
+The value must be `pap_` followed by at least 32 characters. To rotate it, run
+the same commands again. To turn it off, delete it in both places:
+
+```bash
+primitive secrets delete PRIMITIVE_AUTH_PROXY_SECRET
+cd deploy-examples/cloudflare
+pnpm exec wrangler secret delete PRIMITIVE_AUTH_PROXY_SECRET
+```
+
+A change takes up to about two minutes to apply everywhere. Until both places
+hold the same value, all users share one count again.
+
 ## Preview a branch
 
 Run a branch against a child app (an environment like any other) on a preview

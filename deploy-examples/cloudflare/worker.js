@@ -11,6 +11,10 @@
  *
  * The app it serves is the one the build wrote to `dist/__primitive/app.json`:
  * build for another Primitive environment and redeploy to serve that one.
+ *
+ * With the secret `PRIMITIVE_AUTH_PROXY_SECRET` set, on this Worker and as an
+ * app secret, sign-in rate limits count each browser's own address. Without
+ * it, every user signing in through this Worker shares one count.
  */
 import { createAuthProxy } from "js-bao-wss-client/auth-proxy";
 
@@ -44,8 +48,12 @@ async function association(asset) {
 
 export default {
   async fetch(request, env) {
-    // The loader runs only for a path the proxy owns.
-    const proxy = createAuthProxy({ app: () => buildAppJson(env, request) });
+    const proxy = createAuthProxy({
+      // Runs only for a path the proxy owns.
+      app: () => buildAppJson(env, request),
+      // Sent only when both are set. Cloudflare sets cf-connecting-ip itself, so a browser cannot choose it.
+      edge: { token: env.PRIMITIVE_AUTH_PROXY_SECRET, clientAddress: request.headers.get("cf-connecting-ip") },
+    });
     const answer = await proxy(request);
     if (answer) return answer;
 

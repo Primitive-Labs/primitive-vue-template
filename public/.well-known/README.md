@@ -93,10 +93,12 @@ else, the document, the web route and the iOS side's
 `emailSignInWebCallbackPath` no longer name one URL, and the link opens in the
 browser with nothing to read.
 
-The generated document keeps the `"?": { "magic_token": "*" }` constraint. The
+The generated document keeps the `"?": { "magic_token": "?*" }` constraint. The
 same `/oauth/callback` path is where Google's OAuth redirect lands, with a
 `?code=` query; a path-only claim would hand those redirects to the iOS app,
-which has no page to render them.
+which has no page to render them. The pattern is `?*`, at least one character,
+because Apple reads a missing query item as an empty string and a bare `*`
+matches that too.
 
 ## 3. Verify what the domain actually serves
 
@@ -138,6 +140,36 @@ merge `https://<your-domain>/oauth/callback` into the existing
 `[auth].emailRedirectUris` array in `config/app.toml` (run
 `primitive config pull --only app` first if you do not have that file yet),
 then `primitive config push --only app`.
+
+## Opening other pages in the app
+
+To make a link to another page open the iOS app, list its path under
+`universalLinks`, at the top level of `primitive/config.json`:
+
+```json
+{
+  "universalLinks": [
+    { "path": "/accounts", "query": { "tab": "connections" } },
+    { "path": "/invite/*" }
+  ],
+  "environments": { "prod": { "…": "…" } }
+}
+```
+
+`path` and the `query` values are Apple patterns: `*` matches any run of
+characters, `?*` in a query value at least one. An entry with no `query` matches
+the path whatever its query. The list applies to every environment with an
+`iosAppId`; leave the sign-in callback out of it, because the document always
+includes it.
+
+Rebuild and deploy, then handle the URL in the app: in the Swift template,
+`routePlatformLink(_:)` returns it as `.notAPlatformLink(url)` for your own
+routes.
+
+The document excludes `/oauth/callback` ahead of your paths, so a broad one such
+as `/*` never takes the OAuth redirect into the app. An app that moves its
+sign-in callback away from `/oauth/callback` does not get that exclusion for the
+new path.
 
 ## Writing the document by hand
 
