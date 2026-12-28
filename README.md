@@ -14,6 +14,8 @@ primitive login
 primitive whoami    # confirm app + server endpoint (the app this project's environment names)
 ```
 
+Once a project exists, this template pins its own `primitive-admin` in `package.json`: run the `primitive` commands below as `pnpm exec primitive …` rather than bare, which runs whatever version is installed globally on this machine instead of this project's pin.
+
 For platform documentation, query the CLI directly rather than searching elsewhere:
 
 ```bash

@@ -24,6 +24,16 @@ get the right guides and when to read them. It deliberately teaches nothing abou
 itself: never write Primitive code, answer a Primitive question, or run a Primitive command from
 memory or from this file. Fetch the guide.
 
+Every `primitive` command below is shorthand: inside a project that pins the CLI — a
+`package.json` dependency, run as `pnpm exec primitive …`, or a build-script wrapper like the
+Swift template's `scripts/codegen.sh --run-cli …` — run it through that wrapper, never a bare
+`primitive`, so your commands resolve the same CLI the project's own build does, rather than a
+third, unrelated copy. That is not always the project's pin: the Swift wrapper's resolution
+prefers an installed `primitive` over its pin, so on a machine that has one installed, run the
+version or range `.primitive-cli-version` names with
+`npx -y "primitive-admin@$(cat .primitive-cli-version)" <args…>`, from the app's root folder
+where that file is, or `PRIMITIVE_CLI` set to a matching install.
+
 ## Getting the guides
 
 `primitive guides` works anywhere, inside a Primitive project or not.
