@@ -11,6 +11,7 @@
  * Apps can customize navigation items, menu actions, and styling.
  */
 import primitiveLogoIcon from "@/assets/primitive-logo.png";
+import AppIcon from "@/components/shared/AppIcon.vue";
 import PrimitiveUserMenu, {
   type UserMenuItem,
 } from "@/components/shared/PrimitiveUserMenu.vue";
@@ -92,7 +93,13 @@ function handleUserMenuItemClick(itemId: string): void {
       <div
         class="flex w-full items-center gap-2 rounded-md px-3 py-2.5 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-0 group-data-[collapsible=icon]:p-0"
       >
-        <img :src="primitiveLogoIcon" alt="App Icon" class="size-5 shrink-0" />
+        <AppIcon class="size-5 rounded text-[10px]">
+          <img
+            :src="primitiveLogoIcon"
+            alt="App Icon"
+            class="size-5 shrink-0"
+          />
+        </AppIcon>
         <span
           class="flex-1 text-left text-base font-medium leading-tight truncate group-data-[collapsible=icon]:hidden"
         >

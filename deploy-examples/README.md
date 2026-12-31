@@ -22,7 +22,11 @@ Whatever serves the app must:
 3. **Serve `/.well-known/apple-app-site-association` as `application/json`**
    when the build has one (an environment with `iosAppId`), and nothing at that
    path when it has none.
-4. **Be trusted by the app.** Add the origin to `[cors].allowedOrigins` and
+4. **Serve `/sw.js` so that browsers check it again** (`Cache-Control: no-cache`,
+   or no long `max-age`). It names the files of the build it came with. When the
+   app opens offline (`src/config/offlineLaunch.ts`), the page at `/` must also
+   keep the `<meta name="primitive-build">` tag the build wrote.
+5. **Be trusted by the app.** Add the origin to `[cors].allowedOrigins` and
    `<origin>/oauth/callback` to `[auth].emailRedirectUris` in
    `primitive/<env>/app.toml` (and to the Google web client's redirect URIs if
    the app uses Google sign-in), then run `primitive config push --only app`.

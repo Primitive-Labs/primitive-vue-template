@@ -12,10 +12,11 @@ import {
   WebAuthnAbortService,
 } from "@simplewebauthn/browser";
 import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
-import { ArrowLeft, Clock, Loader2, Lock, Mail } from "@lucide/vue";
+import { ArrowLeft, Clock, Loader2, Lock, Mail, WifiOff } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { config } from "@/config/envConfig";
+import { SessionEndedError } from "@/lib/authCompletion";
 import { appBaseLogger } from "@/lib/logger";
 import { isIOS } from "@/lib/utils";
 import { AUTH_CODES, AuthError, useUserStore } from "@/stores/userStore";
@@ -139,6 +140,10 @@ const showGoogleButton = computed(() => {
  * the request is rejected by CORS). When set, no sign-in methods are available.
  */
 const authConfigError = computed(() => user.authConfigError);
+
+/** The server was not reached, as opposed to refusing this app's origin. */
+const isOffline = computed(() => user.authConfigFailure === "offline");
+const isRetrying = ref(false);
 
 // The origin this app is served from. The browser sends this as the CORS
 // `Origin` header on every request to the Primitive server, and the server
@@ -350,6 +355,7 @@ async function handleOtpVerify(): Promise<void> {
     error.value = null;
 
     const result = await user.verifyOtp(sentEmail.value, otpCode.value);
+    if (!result.ok) throw new SessionEndedError();
 
     logger.debug("OTP verified successfully, continuing", {
       isNewUser: result.isNewUser,
@@ -357,6 +363,14 @@ async function handleOtpVerify(): Promise<void> {
     proceedAfterAuth(result.isNewUser ?? false, result.promptAddPasskey);
   } catch (e: unknown) {
     logger.error("OTP verification error", e);
+    if (e instanceof SessionEndedError) {
+      // The code is used up: start again from the email address.
+      otpCode.value = "";
+      clearResendTimer();
+      error.value = e.message;
+      loginState.value = "error";
+      return;
+    }
     loginState.value = "email-sent";
 
     if (e instanceof AuthError) {
@@ -528,6 +542,23 @@ async function startPasskeyConditionalUI(): Promise<void> {
   }
 }
 
+/** Load the sign-in options again, after they could not be reached. */
+async function retryAuthConfig(): Promise<void> {
+  if (isRetrying.value) return;
+  isRetrying.value = true;
+  try {
+    await user.loadAuthConfig();
+  } finally {
+    isRetrying.value = false;
+  }
+  // The session could not be restored offline, and was now.
+  if (user.isAuthenticated) void router.push(continueUrl.value);
+}
+
+function handleOnline(): void {
+  if (isOffline.value) void retryAuthConfig();
+}
+
 // Validation helpers
 function validateRouteExists(routeName: string, propName: string): boolean {
   try {
@@ -545,6 +576,7 @@ function validateRouteExists(routeName: string, propName: string): boolean {
 // Lifecycle
 onMounted(() => {
   void user.loadAuthConfig();
+  window.addEventListener("online", handleOnline);
 
   // Validate route props early to catch configuration errors
   if (props.defaultContinueRoute) {
@@ -568,6 +600,7 @@ watch(
 );
 
 onUnmounted(() => {
+  window.removeEventListener("online", handleOnline);
   // Clean up passkey conditional UI
   WebAuthnAbortService.cancelCeremony();
   // Clean up OTP resend timer
@@ -593,13 +626,36 @@ onUnmounted(() => {
             </h1>
           </div>
 
+          <!-- The server was not reached: nothing to configure, only to wait
+               for. The page also tries again when the browser is back online. -->
+          <div
+            v-if="isOffline"
+            data-testid="login-offline"
+            class="space-y-4 rounded-md bg-muted p-4 text-center text-sm"
+          >
+            <WifiOff class="mx-auto h-6 w-6 text-muted-foreground" />
+            <div class="space-y-1">
+              <p class="font-medium">You're offline</p>
+              <p class="text-muted-foreground">{{ authConfigError }}</p>
+            </div>
+            <Button
+              variant="outline"
+              class="w-full"
+              :disabled="isRetrying"
+              @click="retryAuthConfig"
+            >
+              Try again
+            </Button>
+          </div>
+
           <!-- Auth config failed to load — the request to the Primitive server
                was blocked, almost always because this app's address isn't in
                the app's CORS "Allowed Origins" on the server. CORS origins and
                OAuth redirect URIs are *separate* server settings; both must
                match how this app is actually served. -->
           <div
-            v-if="authConfigError"
+            v-else-if="authConfigError"
+            data-testid="login-blocked"
             class="rounded-md border border-destructive/30 bg-destructive/10 p-4 text-sm space-y-3"
           >
             <p class="font-medium text-destructive">Sign-in is unavailable</p>
@@ -669,6 +725,7 @@ onUnmounted(() => {
           <!-- Error display -->
           <div
             v-if="displayError"
+            data-testid="login-error"
             class="rounded-md bg-destructive/10 p-4 text-sm text-destructive"
           >
             {{ displayError }}

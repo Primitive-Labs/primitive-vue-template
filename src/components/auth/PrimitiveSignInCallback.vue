@@ -8,7 +8,8 @@
  * passkey prompt, `PrimitiveOnboarding.vue`) with the continue URL,
  * `isNewUser` and `promptAddPasskey` as query params. Otherwise it shows the
  * waitlist, access-denied, link-expired (with a resend to the address the
- * link carried, from any tab or browser) or error state.
+ * link carried, from any tab or browser) or error state. A session that ended
+ * before sign-in finished goes to the login page, as it does anywhere else.
  */
 import { AlertTriangle, Clock, Loader2, Lock, Mail } from "@lucide/vue";
 import { computed, onMounted, ref } from "vue";
@@ -59,6 +60,14 @@ async function handleCallback(): Promise<void> {
     continueUrl.value = result.continueUrl;
 
     if (!result.ok) {
+      if (result.sessionEnded) {
+        await router.replace({
+          name: "login",
+          query: { continueURL: result.continueUrl },
+        });
+        return;
+      }
+
       if (result.errorCode === AUTH_CODES.ADDED_TO_WAITLIST) {
         callbackState.value = "waitlisted";
         return;

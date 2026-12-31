@@ -16,7 +16,8 @@
  *   invitation on the way, and record it as carried.
  * - Back on the page, the carried (or still pending) token decides what to
  *   show: the invitation accepted, or an accept with no second prompt.
- * - Signed in with a link: confirm, or sign out and use another account.
+ * - Signed in with a link: confirm, or sign out and use another account. That
+ *   sign-out asks first when it would lose unsent edits, like any other.
  *
  * The rules live in `@/lib/inviteLanding` so they can be tested without Vue.
  */
@@ -41,7 +42,9 @@ import {
 } from "@/lib/inviteLanding";
 import { getAppClient } from "@/lib/client";
 import { appBaseLogger } from "@/lib/logger";
+import { signOutQuestion } from "@/lib/unsentEdits";
 import { useUserStore } from "@/stores/userStore";
+import SignOutConfirm from "@/components/auth/SignOutConfirm.vue";
 import { Button } from "@/components/ui/button";
 import PrimitiveLogoSpinner from "@/components/shared/PrimitiveLogoSpinner.vue";
 
@@ -111,11 +114,26 @@ function goToSignIn(): void {
   });
 }
 
+/** The member a switch of account signs out, read before it asks. */
+const switchingFrom = ref<string | null>(null);
+const unsentEdits = ref<number | null>(0);
+const isAskingToSignOut = ref(false);
+
+async function askToSwitchAccount(): Promise<void> {
+  switchingFrom.value = await user.signedInMember();
+  unsentEdits.value =
+    switchingFrom.value === null ? 0 : await user.unsentEdits();
+  if (signOutQuestion(unsentEdits.value) === null) await signOutAndRetry();
+  else isAskingToSignOut.value = true;
+}
+
 async function signOutAndRetry(): Promise<void> {
+  isAskingToSignOut.value = false;
   // Store the token as pending (which empties the carried slot) so the next
   // sign-in carries it, then come back here.
   if (current.value) setPendingInviteToken(current.value.token);
-  await user.logout();
+  acceptState.value = "processing";
+  await user.logout(undefined, { startedAs: switchingFrom.value });
   goToSignIn();
 }
 
@@ -345,7 +363,7 @@ onMounted(handle);
       <Button @click="acceptInvitation" class="w-full">
         Accept with this account
       </Button>
-      <Button @click="signOutAndRetry" variant="outline" class="w-full">
+      <Button @click="askToSwitchAccount" variant="outline" class="w-full">
         Sign out and use a different account
       </Button>
     </div>
@@ -533,7 +551,7 @@ onMounted(handle);
       </Button>
       <Button
         v-if="acceptState === 'token-invalid' && user.isAuthenticated"
-        @click="signOutAndRetry"
+        @click="askToSwitchAccount"
         variant="outline"
         class="w-full"
       >
@@ -565,4 +583,11 @@ onMounted(handle);
       </Button>
     </div>
   </div>
+
+  <SignOutConfirm
+    :is-open="isAskingToSignOut"
+    :unsent-edits="unsentEdits"
+    @confirm="signOutAndRetry"
+    @cancel="isAskingToSignOut = false"
+  />
 </template>

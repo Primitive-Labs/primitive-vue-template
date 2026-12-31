@@ -151,8 +151,9 @@ export function createPrimitiveRouter(
       );
     }
 
-    // Axis 1: sign-in gate.
-    if (requireSignIn && !user.isAuthenticated) {
+    // Axis 1: sign-in gate. A member whose sign-out is still running is out.
+    const isSignedIn = user.isAuthenticated && !user.isSigningOut;
+    if (requireSignIn && !isSignedIn) {
       if ("routeName" in loginTarget && to.name === loginTarget.routeName) {
         return true;
       }
@@ -171,7 +172,7 @@ export function createPrimitiveRouter(
     }
 
     // Axis 2: authCheck. Only runs for authenticated users.
-    if (authCheck && user.isAuthenticated) {
+    if (authCheck && isSignedIn) {
       let result: AuthCheckResult;
       try {
         result = authCheck(buildAuthContext(user), to);

@@ -7,7 +7,9 @@ import { primitiveBuild } from "primitive-admin/vite";
 import { defineConfig } from "vite";
 import vueDevTools from "vite-plugin-vue-devtools";
 
+import { offlineLaunch } from "./src/config/offlineLaunch.ts";
 import { appVersion } from "./vite-plugins/appVersion.ts";
+import { offlineShell } from "./vite-plugins/offlineShell.ts";
 import { sqlJsNodeBuiltins } from "./vite-plugins/sqlJsNodeBuiltins.ts";
 
 // https://vite.dev/config/
@@ -32,6 +34,9 @@ export default defineConfig(() => {
       // version.json beside the bundle for the update banner. Stops the build
       // on a version the client would refuse.
       appVersion(),
+      // Stamps the build id into the page and, with offlineLaunch on, lists
+      // the app's files in sw.js, which keeps them for an offline launch.
+      offlineShell({ enabled: offlineLaunch }),
     ],
     build: {
       // Vite's chunk-size advisory is off: the Primitive client alone is far

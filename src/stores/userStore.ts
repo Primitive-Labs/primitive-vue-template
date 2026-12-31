@@ -13,8 +13,13 @@
  * (`emailSignInLinkTarget()`) and which URLs are callbacks
  * (`handleSignInCallback()`). The store adds the app's continuation bag
  * (`src/lib/signInState.ts`) and its state.
+ *
+ * It also owns what the app shows of a session: who is signed in with or
+ * without the server, when a session is over (`sessionEnded`), what a sign-out
+ * removes (`logout`), and the device check of an offline launch.
  */
 import type {
+  JsBaoClient,
   JsBaoEvents,
   StatusChangedEvent,
   UserProfile,
@@ -26,11 +31,37 @@ import {
 } from "js-bao-wss-client";
 import { defineStore } from "pinia";
 import { ref } from "vue";
-import { getAppClient } from "../lib/client";
+import { offlineLaunch } from "../config/offlineLaunch";
+import {
+  answeredWithin,
+  completeForMember,
+  readOwnProfile,
+  SessionEndedError,
+} from "../lib/authCompletion";
+import {
+  classifyAuthConfigFailure,
+  type AuthConfigFailure,
+} from "../lib/authConfigFailure";
+import { getAppClient, getAppClientOptions } from "../lib/client";
+import {
+  forget,
+  launchGate,
+  OFFLINE_LAUNCH_WAIT_MS,
+  recall,
+  remember,
+  rememberable,
+  shouldForget,
+  shouldLock,
+  verifyOnDevice,
+  type RememberedPasskey,
+} from "../lib/deviceUnlock";
 import { getPendingInviteToken, settleInviteToken } from "../lib/inviteToken";
 import { inviteTokenAfterSignIn } from "../lib/inviteLanding";
 import { appBaseLogger } from "../lib/logger";
+import { provisionalProfile } from "../lib/provisionalProfile";
 import { emailSignInRedirect, readStateBag } from "../lib/signInState";
+import { maySignOut, signOutMember } from "../lib/signOutGuard";
+import { countUnsentEdits } from "../lib/unsentEdits";
 export { AUTH_CODES, AuthError } from "js-bao-wss-client";
 export type { UserProfile } from "js-bao-wss-client";
 
@@ -60,6 +91,10 @@ export interface AuthConfig {
    * there is no method to enable, choose, or fall back to.
    */
   emailSignInEnabled: boolean;
+  /** The app's icon, an https URL; null when none is set. */
+  iconUrl: string | null;
+  /** The app's brand color, `#` and six hex digits; null when none is set. */
+  brandColor: string | null;
 }
 
 /**
@@ -94,6 +129,14 @@ export type SignInCallbackOutcome =
       email?: string;
       /** Where the link would have continued; from the link's bag, else "/". */
       continueUrl: string;
+      sessionEnded: false;
+    }
+  | {
+      ok: false;
+      /** The link worked, but the session ended before sign-in finished. */
+      sessionEnded: true;
+      /** Where the link would have continued, else "/". */
+      continueUrl: string;
     };
 
 /**
@@ -104,12 +147,15 @@ export interface PasskeyInfo {
   deviceName: string;
   createdAt: string;
   lastUsedAt?: string;
+  /** The start of the credential's id, as the server shortens it. */
+  credentialIdPreview?: string | null;
 }
 
 /**
  * Result from verifying an OTP code.
  */
 export interface OtpVerifyResult {
+  /** False when the session ended before sign-in finished: nobody is signed in */
   ok: boolean;
   /** User profile after successful verification */
   user?: {
@@ -127,18 +173,41 @@ type AuthFailedPayload = JsBaoEvents["auth-failed"];
 
 // Module-scoped lifecycle flags and resources
 let initStarted = false;
-let removeStatusListener: (() => void) | null = null;
-let removeAuthSuccess: (() => void) | null = null;
-let removeAuthFailed: (() => void) | null = null;
+// The client whose events the store follows, from the first one it gets.
+let followed: JsBaoClient | null = null;
+// How many sessions have ended. A wait that began before the last one ended
+// (a profile on its way, an unlock) no longer applies.
+let sessionsEnded = 0;
+// Whether `currentUser` is the server's: loaded by a sign-in or a start that
+// waited for it, or read since the page connected. Until then it is read again.
+let profileFromServer = false;
+// The store's reads of the profile the server has not answered yet.
+const profileReads = new Set<Promise<unknown>>();
+// Who the lock screen is for, and the passkey it asks for.
+let lock: { userId: string; passkey: RememberedPasskey } | null = null;
+// The unlock the browser is asking about now: aborting it takes its prompt down.
+let unlockPrompt: AbortController | null = null;
+// The sign-out under way: until it settles the client still holds the member
+// who is leaving, and their data.
+let signOutInProgress: Promise<void> | null = null;
+// The relying party of each passkey ceremony started, by its challenge token.
+const ceremonyRpIds = new Map<string, string>();
+// The shortened credential id of every passkey listed on this page. Never
+// emptied: a passkey keeps its id, and a late list can be another member's.
+const passkeyPreviews = new Map<string, string | null | undefined>();
 // De-duplicates concurrent loadAuthConfig() calls. Lazily fetched on first
 // access so we don't pay the round trip on cold loads where the user is
-// already authenticated and never sees the login UI.
+// already authenticated and never sees the login UI. A sign-out empties it:
+// what an earlier load answers then is dropped.
 let authConfigPromise: Promise<void> | null = null;
 // Ensures completeAuthentication() runs exactly once per login. The
 // auth-success event can fire synchronously during a verify or a callback,
 // starting a concurrent call that races the explicit one; the guard
 // serialises them so isAuthenticated is set once the profile is loaded.
-let completeAuthPromise: Promise<void> | null = null;
+let completeAuthPromise: Promise<boolean> | null = null;
+
+/** Where remembered passkeys are kept; read only inside `deviceUnlock`'s calls. */
+const deviceStorage = () => localStorage;
 
 export const useUserStore = defineStore("user", () => {
   const logger = appBaseLogger.forScope("userStore");
@@ -154,12 +223,26 @@ export const useUserStore = defineStore("user", () => {
    * This is a live reactive signal, not a one-time gate — it can transition
    * in both directions at any time after initialization:
    * - `false → true`: returning user during initialize(), sign-in callback, code, passkey
-   * - `true → false`: session expiry (auth-failed event), explicit logout
+   * - `true → false`: session expiry (auth-failed event), a sign-out here or in another tab
    *
    * Components inside AppLayout can assume this is true (the layout gates on it).
    * Components outside AppLayout should watch this reactively.
    */
   const isAuthenticated = ref(false);
+
+  /**
+   * Whether a sign-out here is still removing the member's data.
+   * `isAuthenticated` turns false when it ends; until then the router and
+   * AppLayout already show none of the app, and the login page waits.
+   */
+  const isSigningOut = ref(false);
+
+  /**
+   * Whether the app was opened offline and waits for the member to unlock it
+   * with this device's passkey. `App.vue` shows the lock instead of the app
+   * while it is. The member is signed in: `isAuthenticated` stays true.
+   */
+  const deviceLocked = ref(false);
 
   /**
    * Whether the app has network connectivity.
@@ -195,6 +278,126 @@ export const useUserStore = defineStore("user", () => {
    */
   const authConfigError = ref<string | null>(null);
 
+  /**
+   * Why the auth configuration did not load: `offline` when the server was not
+   * reached, `blocked` when it was and refused this app's origin. Null exactly
+   * when `authConfigError` is.
+   */
+  const authConfigFailure = ref<AuthConfigFailure | null>(null);
+
+  // ---------------------------------------------------------------------------
+  // The session
+  // ---------------------------------------------------------------------------
+
+  /** The member the client holds, restored offline included, or null. */
+  const memberOf = (client: JsBaoClient): string | null =>
+    signOutMember({
+      authenticated: client.isAuthenticated(),
+      userId: client.getUserId(),
+      offlineIdentity: client.getOfflineIdentity(),
+    });
+
+  /** Take the lock down, with the browser's prompt when it is still asking. */
+  const openLock = (): void => {
+    deviceLocked.value = false;
+    unlockPrompt?.abort();
+  };
+
+  /**
+   * The session is over: the server rejected it, or someone signed out.
+   * Changes only what the app shows. It asks the client for nothing, so a
+   * rejected session keeps the member's data for their next sign-in.
+   */
+  const sessionEnded = (): void => {
+    dropPending();
+    isAuthenticated.value = false;
+    currentUser.value = null;
+  };
+
+  /** Whatever still waits for this session's answers no longer applies. */
+  const dropPending = (): void => {
+    sessionsEnded += 1;
+    completeAuthPromise = null;
+    profileFromServer = false;
+    openLock();
+  };
+
+  /**
+   * The client reported the end of a session. During `logout()` here the store
+   * turns signed out when that ends, not on the client's events at its start:
+   * `App.vue` goes to the login page at that moment, and logout()'s caller may
+   * have somewhere better.
+   */
+  const onClientSessionEnded = (): void => {
+    if (!isSigningOut.value) sessionEnded();
+  };
+
+  /**
+   * Follow the client's events. Every start and sign-in calls it, because the
+   * first client can fail to start (offline, with nobody signed in). The
+   * listeners stay through a sign-out, for whoever signs in next.
+   */
+  const follow = (client: JsBaoClient): void => {
+    if (followed === client) return;
+    followed = client;
+    const eventLogger = logger.forScope("events");
+
+    const netSnapshot = client.getNetworkStatus();
+    isOnline.value = netSnapshot.isOnline;
+    eventLogger.debug("Network status:", netSnapshot);
+
+    client.on("status", ({ status, net }: StatusChangedEvent) => {
+      eventLogger.debug("JsBaoClient status:", status, net);
+      isOnline.value = !!net?.isOnline;
+      if (status === "connected") onConnected(client);
+    });
+
+    // `on` takes a sync listener; the promises discarded here belong to
+    // functions that catch their own failures.
+    client.on("auth-success", () => {
+      eventLogger.debug("Event Received: auth-success");
+      // The same member's token was renewed, or someone signed in.
+      const same =
+        !isSigningOut.value &&
+        isAuthenticated.value &&
+        currentUser.value?.userId === memberOf(client);
+      void (same ? refreshProfile(client) : completeAfterAuthSuccess());
+    });
+
+    // Update state but let the app handle navigation: App.vue watches
+    // isAuthenticated and goes to login when it turns false.
+    client.on("auth-failed", ({ message }: AuthFailedPayload) => {
+      eventLogger.debug("Event Received: auth-failed:", message);
+      // Reported too when the client gives up connecting but keeps the
+      // session: the member is still signed in.
+      if (!client.isAuthenticated()) onClientSessionEnded();
+    });
+
+    // A sign-out here or in another of the app's tabs.
+    client.on("auth:logout", onClientSessionEnded);
+
+    // Every other end of a session, such as `client.setToken(null)`.
+    client.on("auth:state", () => {
+      if (memberOf(client) === null) onClientSessionEnded();
+    });
+  };
+
+  /** The server accepted the connection: nothing is offline any more. */
+  const onConnected = (client: JsBaoClient): void => {
+    openLock();
+    void refreshProfile(client);
+    // Menu items read the auth config; an offline start did not get it.
+    if (authConfigFailure.value) void loadAuthConfig();
+  };
+
+  const completeAfterAuthSuccess = async (): Promise<void> => {
+    try {
+      await completeAuthentication();
+    } catch (e: unknown) {
+      logger.error("Completing authentication failed:", e);
+    }
+  };
+
   // ---------------------------------------------------------------------------
   // Initialization
   // ---------------------------------------------------------------------------
@@ -223,58 +426,21 @@ export const useUserStore = defineStore("user", () => {
       // consumers (e.g., menu items) read `authConfig.value` and treat
       // null as "feature unavailable until loaded".
 
+      follow(client);
+
       // Initialize authentication state
       const alreadyAuthenticated = client.isAuthenticated();
       initLogger.debug("Authentication state:", alreadyAuthenticated);
 
       if (alreadyAuthenticated) {
-        await completeAuthentication();
+        // Side by side: a server that does not answer is waited for once.
+        await Promise.all([
+          completeAuthentication({
+            profileWaitMs: offlineLaunch ? OFFLINE_LAUNCH_WAIT_MS : undefined,
+          }),
+          lockOfflineLaunch(client),
+        ]);
       }
-
-      // Initialize network status and status listener
-      const netSnapshot = client.getNetworkStatus();
-      isOnline.value = netSnapshot.isOnline;
-      initLogger.debug("Network status:", netSnapshot);
-
-      const statusHandler = ({ status, net }: StatusChangedEvent) => {
-        initLogger.debug("JsBaoClient status:", status, net);
-        isOnline.value = !!net?.isOnline;
-      };
-      client.on("status", statusHandler);
-      removeStatusListener = () => client.off("status", statusHandler);
-
-      const authSuccessHandler = async () => {
-        initLogger.debug("Event Received: auth-success");
-        if (!isAuthenticated.value) {
-          try {
-            await completeAuthentication();
-          } catch (e: unknown) {
-            initLogger.error("Completing authentication failed:", e);
-          }
-        }
-      };
-      // `on` takes a sync listener; each handler here catches its own
-      // failures, so its promise is discarded on purpose.
-      const onAuthSuccess = () => void authSuccessHandler();
-      client.on("auth-success", onAuthSuccess);
-      removeAuthSuccess = () => client.off("auth-success", onAuthSuccess);
-
-      // On auth-failed, update state but let the app handle navigation.
-      // Apps should watch isAuthenticated and redirect to login when it
-      // transitions from true to false.
-      const authFailedHandler = async ({ message }: AuthFailedPayload) => {
-        initLogger.debug("Event Received: auth-failed:", message);
-        isAuthenticated.value = false;
-        currentUser.value = null;
-        try {
-          await client.logout({ clearOfflineIdentity: true });
-        } catch {}
-        // remain initialized; app handles redirect via watching isAuthenticated
-      };
-      const onAuthFailed = (payload: AuthFailedPayload) =>
-        void authFailedHandler(payload);
-      client.on("auth-failed", onAuthFailed);
-      removeAuthFailed = () => client.off("auth-failed", onAuthFailed);
 
       // initialization complete
       isInitialized.value = true;
@@ -304,11 +470,17 @@ export const useUserStore = defineStore("user", () => {
     if (authConfig.value !== null) return;
     if (authConfigPromise) return authConfigPromise;
     const cfgLogger = logger.forScope("loadAuthConfig");
-    authConfigError.value = null;
-    authConfigPromise = (async () => {
+    const isDropped = () => authConfigPromise !== load;
+    const load: Promise<void> = (async () => {
       try {
         const client = await getAppClient();
+        await signOutInProgress;
+        // A client that could not start offline may find a session only now.
+        if (client.isAuthenticated() && !isAuthenticated.value) {
+          await completeAfterAuthSuccess();
+        }
         const config = await client.getAuthConfig();
+        if (isDropped()) return;
         authConfig.value = {
           appId: config.appId,
           name: config.name,
@@ -321,20 +493,47 @@ export const useUserStore = defineStore("user", () => {
           googleAvailable: googleWebClientAvailable(config),
           hasPasskey: config.hasPasskey,
           emailSignInEnabled: config.emailSignInEnabled,
+          iconUrl: config.iconUrl ?? null,
+          brandColor: config.brandColor ?? null,
         };
+        authConfigError.value = null;
+        authConfigFailure.value = null;
         cfgLogger.debug("Auth config loaded:", authConfig.value);
       } catch (e: unknown) {
         cfgLogger.warn("Failed to fetch auth config:", e);
         // Surface the failure so login pages can show a clear message instead
-        // of a blank form. The most common cause in development is a config
-        // mismatch: this app's origin / redirect URI is not registered for the
-        // app server-side, so the server rejects the request via CORS.
+        // of a blank form. With the server reachable, the most common cause is
+        // a config mismatch: this app's origin / redirect URI is not registered
+        // for the app server-side, so the server rejects the request via CORS.
+        const failure = await classifyAuthConfigFailure({
+          onLine: navigator.onLine,
+          probe: reachApi,
+        });
+        if (isDropped()) return;
+        authConfigFailure.value = failure;
         authConfigError.value =
-          "We couldn't load sign-in options from the Primitive server. The request was blocked or failed — most often because the address this app is served from isn't listed in this Primitive app's CORS Allowed Origins on the server.";
+          failure === "offline"
+            ? "We couldn't reach the server. Check your internet connection, then try again."
+            : "We couldn't load sign-in options from the Primitive server. The request was blocked or failed — most often because the address this app is served from isn't listed in this Primitive app's CORS Allowed Origins on the server.";
         authConfigPromise = null;
       }
     })();
-    return authConfigPromise;
+    authConfigPromise = load;
+    return load;
+  };
+
+  /**
+   * Reach the API in a way CORS does not apply to: any answer resolves, and
+   * only a server that is not there rejects.
+   */
+  const reachApi = async (): Promise<unknown> => {
+    const { apiUrl } = getAppClientOptions() ?? {};
+    if (!apiUrl) return undefined;
+    return fetch(apiUrl, {
+      mode: "no-cors",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    });
   };
 
   /**
@@ -400,12 +599,14 @@ export const useUserStore = defineStore("user", () => {
   const handleSignInCallback = async (): Promise<SignInCallbackOutcome> => {
     const callbackLogger = logger.forScope("handleSignInCallback");
     const inviteToken = getPendingInviteToken() ?? undefined;
+    let continueUrl = "/";
 
     try {
       const client = await getAppClient();
       const result = await client.handleSignInCallback(undefined, {
         inviteToken,
       });
+      continueUrl = result.continueUrl ?? "/";
       // A link opened in another tab has no pending token; the bag carried it.
       const carried = inviteTokenAfterSignIn(inviteToken, result.state);
       if (carried) settleInviteToken(carried);
@@ -414,16 +615,19 @@ export const useUserStore = defineStore("user", () => {
         isNewUser: result.isNewUser,
       });
 
-      await completeAuthentication();
+      await finishSignIn();
 
       return {
         ok: true,
-        continueUrl: result.continueUrl ?? "/",
+        continueUrl,
         isNewUser: result.isNewUser ?? false,
         promptAddPasskey: result.promptAddPasskey ?? false,
       };
     } catch (err: unknown) {
       callbackLogger.error("Sign-in callback failed:", err);
+      if (err instanceof SessionEndedError) {
+        return { ok: false, sessionEnded: true, continueUrl };
+      }
       const errorCode = err instanceof AuthError ? err.code : undefined;
       const errorMessage =
         err instanceof Error ? err.message : "Authentication failed";
@@ -445,6 +649,7 @@ export const useUserStore = defineStore("user", () => {
         tokenExpiredOrUsed,
         email: bag?.email,
         continueUrl: bag?.continueUrl ?? "/",
+        sessionEnded: false,
       };
     }
   };
@@ -486,7 +691,8 @@ export const useUserStore = defineStore("user", () => {
         promptAddPasskey: result.promptAddPasskey,
       });
 
-      await completeAuthentication();
+      // Signed out, here or in another tab, while the profile loaded.
+      if (!(await completeAuthentication())) return { ok: false };
 
       return {
         ok: true,
@@ -522,13 +728,19 @@ export const useUserStore = defineStore("user", () => {
     try {
       const client = await getAppClient();
       const result = await client.passkeyAuthFinish(credential, challengeToken);
+      const { userId } = result.user;
 
       passkeyLogger.debug("Passkey sign-in successful", {
-        userId: result.user.userId,
+        userId,
         isNewUser: result.isNewUser,
       });
 
-      await completeAuthentication();
+      // Before the wait for the profile: the client has stored the session, so
+      // a page closed during that wait still opens locked offline.
+      if (memberOf(client) === userId) {
+        rememberPasskey(client, userId, credential, challengeToken);
+      }
+      await finishSignIn();
 
       return { isNewUser: result.isNewUser };
     } catch (err: unknown) {
@@ -552,6 +764,8 @@ export const useUserStore = defineStore("user", () => {
 
     const client = await getAppClient();
     const result = await client.passkeyAuthStart();
+    const { rpId } = result.options as { rpId?: string };
+    if (rpId) ceremonyRpIds.set(result.challengeToken, rpId);
     passkeyLogger.debug("Passkey auth options received");
     return result;
   };
@@ -575,6 +789,9 @@ export const useUserStore = defineStore("user", () => {
     try {
       const client = await getAppClient();
       const inviteToken = getPendingInviteToken() ?? undefined;
+      // Whose passkey it is: someone else can be signed in when the answer comes.
+      const userId = memberOf(client);
+      const endedBefore = sessionsEnded;
       const result = await client.passkeyRegisterFinish(
         credential,
         challengeToken,
@@ -582,6 +799,13 @@ export const useUserStore = defineStore("user", () => {
         { inviteToken }
       );
       if (inviteToken) settleInviteToken(inviteToken);
+      if (
+        userId !== null &&
+        sessionsEnded === endedBefore &&
+        memberOf(client) === userId
+      ) {
+        rememberPasskey(client, userId, credential, challengeToken);
+      }
       passkeyLogger.debug("Passkey registered successfully");
       return result;
     } catch (err: unknown) {
@@ -605,6 +829,8 @@ export const useUserStore = defineStore("user", () => {
 
     const client = await getAppClient();
     const result = await client.passkeyRegisterStart();
+    const { rp } = result.options as { rp?: { id?: string } };
+    if (rp?.id) ceremonyRpIds.set(result.challengeToken, rp.id);
     passkeyLogger.debug("Passkey registration options received");
     return result;
   };
@@ -624,7 +850,11 @@ export const useUserStore = defineStore("user", () => {
       passkeyLogger.debug("Passkeys retrieved", {
         count: result.passkeys.length,
       });
-      return result.passkeys;
+      const passkeys: PasskeyInfo[] = result.passkeys;
+      for (const { passkeyId, credentialIdPreview } of passkeys) {
+        passkeyPreviews.set(passkeyId, credentialIdPreview);
+      }
+      return passkeys;
     } catch (err: unknown) {
       passkeyLogger.error("Failed to list passkeys:", err);
       throw err;
@@ -645,8 +875,18 @@ export const useUserStore = defineStore("user", () => {
 
     try {
       const client = await getAppClient();
+      // Whose passkey it is: someone else can be signed in when the answer comes.
+      const userId = memberOf(client);
       const result = await client.passkeyDelete(passkeyId);
       passkeyLogger.debug("Passkey deleted successfully");
+      if (userId !== null) {
+        const member = { appId: client.getAppId(), userId };
+        const passkey = recall(deviceStorage, member);
+        const preview = passkeyPreviews.get(passkeyId);
+        if (passkey && shouldForget(passkey.credentialId, preview)) {
+          forget(deviceStorage, member);
+        }
+      }
       return result;
     } catch (err: unknown) {
       passkeyLogger.error("Failed to delete passkey:", err);
@@ -679,6 +919,110 @@ export const useUserStore = defineStore("user", () => {
       passkeyLogger.error("Failed to rename passkey:", err);
       throw err;
     }
+  };
+
+  // ---------------------------------------------------------------------------
+  // The device check of an offline launch
+  // ---------------------------------------------------------------------------
+
+  /** Remember the passkey a ceremony just used, when this device can unlock with it. */
+  const rememberPasskey = (
+    client: JsBaoClient,
+    userId: string,
+    credential: unknown,
+    challengeToken: string
+  ): void => {
+    if (!offlineLaunch) return;
+    const credentialId = rememberable(credential);
+    if (!credentialId) return;
+    remember(
+      deviceStorage,
+      { appId: client.getAppId(), userId },
+      {
+        credentialId,
+        rpId: ceremonyRpIds.get(challengeToken) ?? window.location.hostname,
+      }
+    );
+  };
+
+  /**
+   * Lock the app when it opened without the server for a member whose passkey
+   * this device remembers. Runs before the app mounts.
+   */
+  const lockOfflineLaunch = async (client: JsBaoClient): Promise<void> => {
+    const userId = memberOf(client);
+    if (!userId) return;
+    const passkey = offlineLaunch
+      ? recall(deviceStorage, { appId: client.getAppId(), userId })
+      : null;
+    lock = passkey && { userId, passkey };
+    const endedBefore = sessionsEnded;
+    deviceLocked.value = await shouldLock({
+      gate: () =>
+        launchGate({
+          enabled: offlineLaunch,
+          restored: true,
+          remembered: passkey !== null,
+          supported: "PublicKeyCredential" in window,
+          offlineIdentity:
+            client.getOfflineIdentity() !== null && !client.getToken(),
+          connected: client.getNetworkStatus().connected === true,
+        }),
+      wait: () => connectionOrTimeout(client, OFFLINE_LAUNCH_WAIT_MS),
+      sessionEnded: () =>
+        sessionsEnded !== endedBefore || memberOf(client) !== userId,
+    });
+  };
+
+  /** Resolves at the connection, at the end of the session, or after `ms`. */
+  const connectionOrTimeout = (
+    client: JsBaoClient,
+    ms: number
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        client.off("status", onStatus);
+        client.off("auth-failed", onSession);
+        client.off("auth:state", onSession);
+        resolve();
+      };
+      const onStatus = ({ status }: StatusChangedEvent) => {
+        if (status === "connected") finish();
+      };
+      const onSession = () => {
+        if (memberOf(client) === null) finish();
+      };
+      const timer = setTimeout(finish, ms);
+      client.on("status", onStatus);
+      client.on("auth-failed", onSession);
+      client.on("auth:state", onSession);
+    });
+
+  /**
+   * Ask this device for the member's passkey and open the app once it verified
+   * them. Call it from a click: browsers ask for a passkey only then. The
+   * browser stops asking when the lock comes down meanwhile. Answers whether
+   * the app is open.
+   */
+  const unlockDevice = async (): Promise<boolean> => {
+    if (!deviceLocked.value || !lock) return !deviceLocked.value;
+    const { userId, passkey } = lock;
+    const endedBefore = sessionsEnded;
+    const prompt = new AbortController();
+    unlockPrompt = prompt;
+    const verified = await verifyOnDevice({
+      ...passkey,
+      get: (options) => navigator.credentials.get(options),
+      signal: prompt.signal,
+    });
+    if (unlockPrompt === prompt) unlockPrompt = null;
+    const sameSession =
+      sessionsEnded === endedBefore &&
+      followed !== null &&
+      memberOf(followed) === userId;
+    if (verified && sameSession) openLock();
+    return !deviceLocked.value;
   };
 
   // ---------------------------------------------------------------------------
@@ -834,11 +1178,18 @@ export const useUserStore = defineStore("user", () => {
 
     try {
       const client = await getAppClient();
+      const session = sessionsEnded;
       const updatedProfile = await client.me.update(data);
       profileLogger.debug("Profile updated successfully", updatedProfile);
 
       // Update local state immediately (client also emits meUpdated event)
-      currentUser.value = updatedProfile;
+      if (
+        session === sessionsEnded &&
+        updatedProfile?.userId === currentUser.value?.userId
+      ) {
+        currentUser.value = updatedProfile;
+        profileFromServer = true;
+      }
 
       return updatedProfile;
     } catch (err: unknown) {
@@ -883,6 +1234,7 @@ export const useUserStore = defineStore("user", () => {
       });
 
       const client = await getAppClient();
+      const session = sessionsEnded;
       const result = await client.me.uploadAvatar(
         resizedImage,
         outputContentType
@@ -893,7 +1245,10 @@ export const useUserStore = defineStore("user", () => {
 
       // Refresh the profile to get updated avatarUrl
       const updatedProfile = await client.me.get({ refreshNetwork: true });
-      if (updatedProfile) {
+      if (
+        session === sessionsEnded &&
+        updatedProfile?.userId === currentUser.value?.userId
+      ) {
         currentUser.value = updatedProfile;
       }
 
@@ -946,112 +1301,252 @@ export const useUserStore = defineStore("user", () => {
   };
 
   /**
-   * Internal helper that loads the user profile.
-   * Called by completeAuthentication() - do not call directly.
+   * The member's profile, from this device when it has one, else from the
+   * server. A member restored offline may have neither: theirs holds what the
+   * client knows, with empty `properties`, until the server answers.
    */
-  const onAuthentication = async (): Promise<void> => {
-    const authLogger = logger.forScope("onAuthentication");
-    authLogger.debug("Starting: fetching user profile");
-    const client = await getAppClient();
+  const loadProfile = async (
+    client: JsBaoClient,
+    userId: string,
+    profileWaitMs?: number
+  ): Promise<{
+    profile: UserProfile;
+    source: "device" | "server" | "none";
+  }> => {
+    const authLogger = logger.forScope("loadProfile");
     try {
-      const profile = await client.me.get();
-      authLogger.debug("Authenticated profile:", profile);
-      currentUser.value = profile;
+      const stored = await client.me.get({ waitForLoad: "local" });
+      if (stored?.userId === userId) {
+        return { profile: stored, source: "device" };
+      }
+      // No token means the server was not reached: asking would only wait.
+      if (client.getToken()) {
+        // Not the read's own `serverTimeoutMs`: the client reads the profile
+        // at its start too, and a read that joins that one takes its timeout.
+        const profile = await answeredWithin(
+          profileFromNetwork(client, userId),
+          profileWaitMs
+        );
+        if (profile) return { profile, source: "server" };
+      }
     } catch (e: unknown) {
       authLogger.warn("Failed to fetch profile after authentication:", e);
+    }
+    return {
+      profile: provisionalProfile({
+        userId,
+        appId: client.getAppId(),
+        identity: client.getOfflineIdentity(),
+      }),
+      source: "none",
+    };
+  };
+
+  /** The member's profile as the server has it, never another member's. */
+  const profileFromNetwork = (
+    client: JsBaoClient,
+    userId: string
+  ): Promise<UserProfile | null> => {
+    const read = readOwnProfile({ userId, appId: client.getAppId() }, () =>
+      client.me.get({ waitForLoad: "network" })
+    );
+    profileReads.add(read);
+    const answered = () => profileReads.delete(read);
+    void read.then(answered, answered);
+    return read;
+  };
+
+  /**
+   * Replace a profile the device had with the server's, once it answers. One
+   * read before the page is connected is shown, and read again once it is: the
+   * profile can have changed in between.
+   */
+  const refreshProfile = async (client: JsBaoClient): Promise<void> => {
+    if (profileFromServer || !isAuthenticated.value || isSigningOut.value) {
+      return;
+    }
+    const connected = client.getNetworkStatus().connected === true;
+    try {
+      await completeForMember({
+        member: () => memberOf(client),
+        sessionsEnded: () => sessionsEnded,
+        load: async (userId) => {
+          // The client answers a read with the request still on its way, which
+          // is older than the connection: wait for that one to be over.
+          if (connected) await Promise.allSettled(profileReads);
+          return profileFromServer ? null : profileFromNetwork(client, userId);
+        },
+        commit: (profile) => {
+          if (!profile || profileFromServer) return;
+          currentUser.value = profile;
+          profileFromServer = connected;
+        },
+      });
+    } catch (e: unknown) {
+      logger.warn("Reading the profile from the server failed:", e);
     }
   };
 
   /**
    * Complete the authentication flow: load the profile, then set the
    * authenticated state, so watchers on isAuthenticated see a current user.
+   * A session that ended while the profile loaded stays ended, and one that is
+   * signing out is over. Answers whether the member is signed in.
    *
    * This is the single entry point for all auth paths to finalize
    * authentication; every sign-in method calls it instead of setting
    * isAuthenticated directly.
+   *
+   * @param options.profileWaitMs - The most to wait for a profile the device
+   *   does not have; the app then opens with what the client knows.
    */
-  const completeAuthentication = async (): Promise<void> => {
+  const completeAuthentication = async (
+    options: { profileWaitMs?: number } = {}
+  ): Promise<boolean> => {
     if (completeAuthPromise) {
       return completeAuthPromise;
     }
 
-    completeAuthPromise = (async () => {
+    const completion = (async () => {
       const authLogger = logger.forScope("completeAuthentication");
       authLogger.debug("Completing authentication flow");
+      const client = await getAppClient();
+      follow(client);
+      await signOutInProgress;
 
-      await onAuthentication();
-
-      isAuthenticated.value = true;
-      authLogger.debug("Authentication complete, isAuthenticated set to true");
+      const completed = await completeForMember({
+        member: () => memberOf(client),
+        sessionsEnded: () => sessionsEnded,
+        load: (userId) => loadProfile(client, userId, options.profileWaitMs),
+        commit: ({ profile, source }) => {
+          currentUser.value = profile;
+          profileFromServer = source === "server";
+          isAuthenticated.value = true;
+        },
+      });
+      authLogger.debug("Authentication complete", { completed });
+      // Without a token the server cannot be asked yet.
+      if (client.getToken()) void refreshProfile(client);
+      return completed;
     })();
+    completeAuthPromise = completion;
 
     try {
-      await completeAuthPromise;
+      return await completion;
     } finally {
-      completeAuthPromise = null;
+      // A session that ended meanwhile already made room for the next one.
+      if (completeAuthPromise === completion) completeAuthPromise = null;
+    }
+  };
+
+  /** Complete a sign-in the member just made; throws when it did not last. */
+  const finishSignIn = async (): Promise<void> => {
+    if (!(await completeAuthentication())) throw new SessionEndedError();
+  };
+
+  /** The member signed in now, restored offline included, or null for nobody. */
+  const signedInMember = async (): Promise<string | null> => {
+    try {
+      return memberOf(await getAppClient());
+    } catch {
+      // The client could not start, which it does for anyone it can restore.
+      return null;
     }
   };
 
   /**
-   * Log out the current user and optionally redirect.
-   *
-   * @param redirectTo - Optional URL to redirect to after logout
+   * How many edits on this device the server does not have: what signing out
+   * would lose. Null when they could not be counted.
    */
-  const logout = async (redirectTo?: string): Promise<void> => {
+  const unsentEdits = (): Promise<number | null> =>
+    countUnsentEdits(async () => (await getAppClient()).db3.stored());
+
+  /**
+   * Sign the member out and remove their data from this device: databases,
+   * files, unsent edits, offline access and the remembered passkey. The app's
+   * own files stay. Ask first when `unsentEdits()` is not zero.
+   *
+   * With nobody signed in, or someone other than `startedAs`, it removes
+   * nothing: a session the server rejected keeps its member's data.
+   *
+   * `isSigningOut` is true, and the promise pending, until their data is gone;
+   * `isAuthenticated` turns false then.
+   *
+   * @param redirectTo - Optional URL to redirect to when signing out fails
+   * @param options.startedAs - The member the sign-out was asked for
+   */
+  const logout = async (
+    redirectTo?: string,
+    options: { startedAs?: string | null } = {}
+  ): Promise<void> => {
+    // A client that could not start has nobody signed in.
+    const client = await getAppClient().catch(() => null);
+    if (signOutInProgress) return signOutInProgress;
+    const userId = client && memberOf(client);
+    if (!client || userId === null) {
+      sessionEnded();
+      return;
+    }
+    if (!maySignOut({ startedAs: options.startedAs, now: userId })) return;
+
+    isSigningOut.value = true;
+    dropPending();
+    signOutInProgress = signOut(client, userId, redirectTo).finally(() => {
+      signOutInProgress = null;
+      isSigningOut.value = false;
+    });
+    return signOutInProgress;
+  };
+
+  const signOut = async (
+    client: JsBaoClient,
+    userId: string,
+    redirectTo?: string
+  ): Promise<void> => {
+    // The next sign-in loads the options again; the login page waits for the
+    // sign-out to finish before it does.
+    authConfigPromise = null;
+    authConfig.value = null;
+    authConfigError.value = null;
+    authConfigFailure.value = null;
+    forget(deviceStorage, { appId: client.getAppId(), userId });
+    let signedOut = true;
     try {
-      const client = await getAppClient();
       await client.logout({
-        wipeLocal: false,
-        revokeOffline: false,
+        wipeLocal: true,
+        revokeOffline: true,
         clearOfflineIdentity: true,
       });
     } catch (e: unknown) {
       logger.warn("Logout error:", e);
+      signedOut = !client.isAuthenticated();
       if (redirectTo) window.location.href = redirectTo;
-    } finally {
-      isAuthenticated.value = false;
-      currentUser.value = null;
-      authConfigPromise = null;
-      authConfig.value = null;
-      authConfigError.value = null;
-      // keep isInitialized true; allow re-init by clearing guard
-      if (removeStatusListener) {
-        try {
-          removeStatusListener();
-        } catch {}
-        removeStatusListener = null;
-      }
-      if (removeAuthSuccess) {
-        try {
-          removeAuthSuccess();
-        } catch {}
-        removeAuthSuccess = null;
-      }
-      if (removeAuthFailed) {
-        try {
-          removeAuthFailed();
-        } catch {}
-        removeAuthFailed = null;
-      }
-      completeAuthPromise = null;
-      initStarted = false;
     }
+    if (signedOut) sessionEnded();
   };
 
   return {
     // state
     currentUser,
     isAuthenticated,
+    isSigningOut,
+    deviceLocked,
     isOnline,
     isInitialized,
     authConfig,
     authConfigError,
+    authConfigFailure,
 
     // actions
     initialize,
     loadAuthConfig,
     login,
+    signedInMember,
+    unsentEdits,
     logout,
+
+    // the device check of an offline launch
+    unlockDevice,
 
     // email sign-in (#2884) — one request, one email, both credentials
     requestEmailSignIn,

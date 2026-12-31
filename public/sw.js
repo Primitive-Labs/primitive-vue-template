@@ -304,18 +304,153 @@ self.addEventListener("message", (event) => {
   }
 });
 
-self.addEventListener("install", () => {
+// --- App shell ------------------------------------------------------------
+//
+// With `offlineLaunch` on (src/config/offlineLaunch.ts), the build replaces
+// this line in `dist/sw.js` with its id and the files it wrote, and the worker
+// keeps a copy of them, so the app opens with no network. `null` keeps none.
+const SHELL = null;
+
+const SHELL_CACHE_PREFIX = "primitive-shell:";
+// Stored last: a cache without it is an unfinished install, never served.
+const SHELL_COMPLETE = "/__primitive/shell-complete";
+
+/** The cache key of a path of this app: an absolute URL. */
+function shellKey(path) {
+  return new URL(path, self.location.origin).toString();
+}
+
+/** This build's shell cache, or null when no install of it has finished. */
+async function completeShell() {
+  const name = SHELL_CACHE_PREFIX + SHELL.buildId;
+  if (!(await caches.has(name))) return null;
+  const cache = await caches.open(name);
+  return (await cache.match(shellKey(SHELL_COMPLETE))) ? cache : null;
+}
+
+/** The attributes of one tag, quoted or not; the first of a name counts. */
+function attributesOf(tag) {
+  const attributes = new Map();
+  for (const [, name, double, single, bare] of tag.matchAll(
+    /([^\s"'<>\/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
+  )) {
+    const key = name.toLowerCase();
+    if (!attributes.has(key)) attributes.set(key, double ?? single ?? bare);
+  }
+  return attributes;
+}
+
+/** Whether `html` carries the id tag of this build, however the host rewrote it. */
+function isThisBuild(html) {
+  return (html.match(/<meta\b[^>]*>/gi) ?? []).map(attributesOf).some(
+    (tag) => tag.get("name") === "primitive-build" && tag.get("content") === SHELL.buildId
+  );
+}
+
+/**
+ * Fetch one file of this build and store it. A host that lacks the file may
+ * answer the app's HTML page with 200, and a deploy may land mid-install: both
+ * are failures, so a shell only ever holds the files of one build.
+ */
+async function storeShellFile(cache, path) {
+  const isDocument = path === SHELL.document;
+  const response = await fetch(shellKey(path), { cache: "no-cache" });
+  if (!response.ok) throw new Error(`${path} answered ${response.status}`);
+  const [mediaType] = (response.headers.get("Content-Type") ?? "").split(";");
+  const isHtml = mediaType.trim().toLowerCase() === "text/html";
+  if (isHtml && !isDocument) throw new Error(`${path} answered an HTML page`);
+  const body = isDocument ? await response.text() : await response.arrayBuffer();
+  if (isDocument && !isThisBuild(body)) {
+    throw new Error(`${path} is not the page of build ${SHELL.buildId}`);
+  }
+  // A plain copy: a browser refuses a redirected response for a navigation
+  // (hosts redirect /index.html to /). The body is already decoded, and the
+  // path alone is the key.
+  const headers = new Headers(response.headers);
+  for (const name of ["Content-Encoding", "Content-Length", "Vary"]) headers.delete(name);
+  await cache.put(
+    shellKey(isDocument ? "/" : path),
+    new Response(body, { status: response.status, statusText: response.statusText, headers })
+  );
+}
+
+/**
+ * Store this build's files. Rejects when any of them cannot be stored, which
+ * fails the install: the worker in charge, and its shell, stay as they were.
+ */
+async function installShell() {
+  if (await completeShell()) return;
+  const name = SHELL_CACHE_PREFIX + SHELL.buildId;
+  try {
+    const cache = await caches.open(name);
+    // Every write settles before a failure removes the cache.
+    const results = await Promise.allSettled(
+      SHELL.files.map((path) => storeShellFile(cache, path))
+    );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    await cache.put(shellKey(SHELL_COMPLETE), new Response(""));
+  } catch (e) {
+    logError("installShell", e, { buildId: SHELL.buildId });
+    await caches.delete(name);
+    throw e;
+  }
+}
+
+/** Delete the shells of other builds: all of them when this build keeps none. */
+async function deleteOtherShells() {
+  const own = SHELL && SHELL_CACHE_PREFIX + SHELL.buildId;
+  for (const name of await caches.keys()) {
+    if (name.startsWith(SHELL_CACHE_PREFIX) && name !== own) await caches.delete(name);
+  }
+}
+
+/** The path a request is stored under in the shell, or null when it is not the shell's. */
+function shellPath(request, url) {
+  if (!SHELL || request.method !== "GET" || url.origin !== self.location.origin) return null;
+  const path = url.pathname;
+  if (path.startsWith("/__primitive/") || path.startsWith("/.well-known/")) return null;
+  if (path === "/sw.js" || path === "/version.json") return null;
+  if (request.mode === "navigate" || path === SHELL.document) return "/";
+  return SHELL.files.includes(path) ? path : null;
+}
+
+/** The network's answer, whatever its status; the stored copy only when there is none. */
+async function networkThenShell(request, path) {
+  try {
+    return await fetch(request);
+  } catch (error) {
+    const cache = await completeShell();
+    const stored = cache && (await cache.match(shellKey(path)));
+    if (stored) return stored;
+    throw error;
+  }
+}
+
+// Not named `skipWaiting`: a worker's top-level function would replace the
+// browser's own.
+function takeOverNow() {
   try {
     self.skipWaiting();
   } catch (e) {
     logError("install", e);
   }
+}
+
+self.addEventListener("install", (event) => {
+  if (SHELL) event.waitUntil(installShell().then(takeOverNow));
+  else takeOverNow();
 });
 
 self.addEventListener("activate", (event) => {
   try {
     event.waitUntil(
       (async () => {
+        try {
+          await deleteOtherShells();
+        } catch (e) {
+          logError("activate.deleteOtherShells", e);
+        }
         await self.clients.claim();
       })()
     );
@@ -343,16 +478,13 @@ self.addEventListener("fetch", (event) => {
   try {
     const url = new URL(event.request.url);
 
-    // Quick pre-check: only handle blob downloads, of a document, of a
-    // database (db3) or of a bucket
-    if (
-      !url.pathname.includes("/api/documents/") &&
-      !url.pathname.includes("/api/db3/") &&
-      !url.pathname.includes("/api/blob-buckets/")
-    )
+    // Quick pre-check: blob downloads, of a document, of a database (db3) or
+    // of a bucket, are proxied; the rest is the app shell's, or the browser's
+    if (!isBlobDownload(url.pathname)) {
+      const path = shellPath(event.request, url);
+      if (path !== null) event.respondWith(networkThenShell(event.request, path));
       return;
-    if (!url.pathname.includes("/blobs/")) return;
-    if (!url.pathname.endsWith("/download")) return;
+    }
 
     event.respondWith(
       (async () => {
@@ -374,6 +506,16 @@ self.addEventListener("fetch", (event) => {
     logError("Error in fetch.listener", e);
   }
 });
+
+function isBlobDownload(pathname) {
+  return (
+    (pathname.includes("/api/documents/") ||
+      pathname.includes("/api/db3/") ||
+      pathname.includes("/api/blob-buckets/")) &&
+    pathname.includes("/blobs/") &&
+    pathname.endsWith("/download")
+  );
+}
 
 async function currentToken() {
   return getCachedAuthToken();

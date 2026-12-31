@@ -8,21 +8,9 @@ import {
   CarouselItem,
 } from "@/components/ui/carousel";
 import PrimitiveLogin from "@/components/auth/PrimitiveLogin.vue";
+import AppIcon from "@/components/shared/AppIcon.vue";
 import { config } from "@/config/envConfig";
 import { defineComponent, h, type Component } from "vue";
-
-// App icon component - uses size-full to fill parent container
-const AppIcon = defineComponent({
-  name: "AppIcon",
-  setup() {
-    return () =>
-      h("img", {
-        src: primitiveLogoIcon,
-        alt: "App Icon",
-        class: "size-full",
-      });
-  },
-});
 
 const Feature1Content = defineComponent({
   name: "Feature1Content",
@@ -129,7 +117,13 @@ const autoplayPlugin = Autoplay({
               <div
                 class="flex aspect-square size-8 items-center justify-center rounded-lg border"
               >
-                <AppIcon class="size-6" />
+                <AppIcon class="size-full rounded-md text-sm">
+                  <img
+                    :src="primitiveLogoIcon"
+                    alt="App Icon"
+                    class="size-full"
+                  />
+                </AppIcon>
               </div>
               {{ config.appName }}
             </a>

@@ -4,7 +4,7 @@
  *
  * Auth gate: all child content is gated on `userStore.isAuthenticated`. Components
  * inside this layout can assume `currentUser` is always available. If auth is lost
- * mid-session (e.g. token expiry), children unmount automatically.
+ * mid-session (e.g. token expiry), or a sign-out starts, children unmount automatically.
  *
  * Features:
  * - Desktop: Collapsible sidebar that can minimize to icons
@@ -145,8 +145,9 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Auth gate: child components only mount when authenticated, guaranteeing
-         currentUser is available. If auth is lost mid-session, children unmount. -->
-    <template v-if="!userStore.isAuthenticated">
+         currentUser is available. If auth is lost mid-session, or a sign-out
+         starts, children unmount. -->
+    <template v-if="!userStore.isAuthenticated || userStore.isSigningOut">
       <div class="min-h-screen flex items-center justify-center">
         <PrimitiveLogoSpinner />
       </div>

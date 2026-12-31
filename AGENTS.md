@@ -7,7 +7,7 @@
 - `/src/assets`: Static images/assets
 - `/src/components`: Vue Components. Organized by area.
 - `/src/components/ui`: Installation location for base shadcn-vue components.
-- `/src/config`: The app's environment-derived config and the client options (`envConfig.ts`). `storage.ts` keeps db3s on the device, in the browser's origin-private file system (OPFS): the storage engine's worker, its tab-sharing broker and the two wasm files it asks for. Import the worker and broker only as URLs (`?worker&url`, `?url`), never as constructors, so a test that imports the client options starts no worker.
+- `/src/config`: The app's environment-derived config and the client options (`envConfig.ts`). `storage.ts` keeps db3s on the device, in the browser's origin-private file system (OPFS): the storage engine's worker, its tab-sharing broker and the two wasm files it asks for. Import the worker and broker only as URLs (`?worker&url`, `?url`), never as constructors, so a test that imports the client options starts no worker. `offlineLaunch.ts` is the offline launch setting (see "Offline launch and sign-out" below).
 - `/src/lib`: Shared business logic, not Vue specific -- pure typescript code only. `client.ts` owns the app's one client: `main.ts` calls `initializeAppClient(getJsBaoConfig())`, and everything else uses `await getAppClient()`.
 - `/src/composables`: Vue composables (`useJsBaoDataLoader`, which loads data and reloads on model changes and on the client's `db3:ready` / `db3:gone` / `db3:evicted`).
 - `/src/layouts`: Vue layout components. Used directly by the router to render different layouts for different types of pages based on route
@@ -37,6 +37,14 @@
 - Before running other CLI commands, run `pnpm exec primitive whoami` to confirm the resolved environment, authenticated user, app ID, and server endpoint match this project.
 - ALWAYS fetch the relevant guides before writing code that uses js-bao or js-bao-wss-client — the guides are the source of truth for how the platform works and are updated more often than this file. Run `pnpm exec primitive guides list` to see available topics and `pnpm exec primitive guides get <topic>` to retrieve one.
 - If using Claude Code, the `primitive-platform` skill automates the guides workflow and validates your code against them. Install it with `pnpm exec primitive skill install`, and make sure it's loaded into your context before starting work in this project.
+### Offline launch and sign-out
+
+- `src/config/offlineLaunch.ts` decides whether the app opens without a connection. It is `false`: an open app works offline, opening one needs the network. Set it to `true` and rebuild to change that; it is a constant, never an environment variable. The build then lists its files in `dist/sw.js` (`vite-plugins/offlineShell.ts`), replacing the line `const SHELL = null;` of `public/sw.js`: keep that line exactly once.
+- With it on, a member restored without the server unlocks the app with this device's passkey (`src/lib/deviceUnlock.ts`, `DeviceUnlock.vue`, `userStore.deviceLocked`). `App.vue` renders the lock instead of the routes. It is a screen, not encryption; members with no remembered passkey are not asked.
+- `userStore.logout()` removes the member's data from the device, unsent edits included. Every sign-out in the app reads `signedInMember()`, asks with `SignOutConfirm.vue` when `unsentEdits()` is not `0` (`null` means it could not count), and passes `{ startedAs }`. `userStore.isSigningOut` is true until the data is gone, and `isAuthenticated` turns false then, which is when `App.vue` goes to the login page. Meanwhile the router and `AppLayout` already treat the member as signed out.
+- NEVER call `client.logout()` when a session is rejected (`auth-failed`): it would delete edits the member has not sent. `userStore` only clears its own state then, and the member's next sign-in sends them.
+- `userStore.currentUser` is set for every signed-in member. Offline with no stored profile its `properties` are empty until the server answers, so an `authCheck` must deny by default.
+
 ### Database types
 
 - An app's data lives in databases (db3). Declare a type in `primitive/<env>/db3-types/<type>.toml` (beside the project config), push it with `pnpm exec primitive config push`, then run `pnpm codegen`: it generates `src/models/<type>/` (one class per model, plus that type's `allModels`) for every type file of the SELECTED environment (or of the environment `codegenEnvironment` in `primitive/config.json` names, below), and rewrites `src/models/index.ts`, whose `allModels` the client is initialized with. Import a type's models from `@/models/<type>`. Fetch `pnpm exec primitive guides get databases` for types, records and access.
